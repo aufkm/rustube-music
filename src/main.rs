@@ -489,6 +489,9 @@ extern "C" fn on_handover(_: Id, _: Sel, _: Id) {
         if !keep_playing {
             msg![(); b, c"pause"];
         }
+        // Запасной плеер до этого момента играл беззвучно: звук переходит к нему в тот же миг,
+        // когда активный выключается, поэтому два потока не складываются и громкость не скачет.
+        msg![(); b, c"setVolume:", msg![f32; a, c"volume"] => f32];
         clear_player(a);
         ACTIVE.store(1 - ACTIVE.load(Relaxed), Relaxed);
         {
@@ -533,6 +536,9 @@ extern "C" fn on_handover(_: Id, _: Sel, _: Id) {
     const LEAD: f64 = 0.3;
     let (now, position) = unsafe { (CMClockGetTime(CMClockGetHostTimeClock()), msg![CMTime; a, c"currentTime"].secs()) };
     let start = CMTime { value: now.value + (LEAD * now.timescale as f64) as i64, ..now };
+    // Таймер подмены может опоздать (главный поток занят) — без этого оба плеера какое-то время
+    // звучали бы вместе, то есть заметно громче.
+    msg![(); b, c"setVolume:", 0.0f32 => f32];
     msg![(); b, c"setRate:time:atHostTime:", 1.0 => f32, CMTime::from_secs(position + LEAD) => CMTime, start => CMTime];
     st().switch_at = Some(std::time::Instant::now() + std::time::Duration::from_secs_f64(LEAD));
 }
