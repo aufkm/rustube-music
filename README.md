@@ -1,8 +1,13 @@
+[![Stand With Ukraine](https://raw.githubusercontent.com/vshymanskyy/StandWithUkraine/main/banner-direct.svg)](https://vshymanskyy.github.io/StandWithUkraine/)
+
 <p align="center"><img src="assets/banner.png" alt="RusTube Music" width="820"></p>
 
-# RusTube Music
+# RusTube Music 🇺🇦
 
-A lightweight native YouTube Music player for macOS, written in Rust.
+A lightweight native YouTube Music player for macOS, written in Rust. Made in Ukraine.
+
+> **About the name:** it is **Rus**t + Tube — "Rus" is for the Rust language and has nothing to do
+> with Russia. The author is from Ukraine. Слава Україні!
 
 **YouTube should be ashamed that they can't ship a lightweight app themselves.**
 Their "desktop app" is a browser tab that eats about half a gigabyte of RAM to play a song.

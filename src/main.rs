@@ -1784,7 +1784,16 @@ fn label(parent: Id, frame: Rect, mask: usize, font: Id, color: &CStr) -> Id {
     place(parent, l, frame, mask)
 }
 
+/// Подпись автора. RusTube — от Rust, а не от «рус»: автор из Украины.
+const SIGNATURE: &str = "aufkm — are you fucking kidding me?\n\
+RusTube = Rust + Tube. \"Rus\" is for Rust, not for Russia. Made in Ukraine. Слава Україні! 🇺🇦";
+
 fn main() {
+    // rustube-music --aufkm
+    if std::env::args().any(|a| a == "--aufkm") {
+        println!("{SIGNATURE}");
+        return;
+    }
     unsafe { objc_autoreleasePoolPush() };
     disable_http_cache();
     api::clear_cache();
