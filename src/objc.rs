@@ -52,6 +52,7 @@ unsafe extern "C" {
     pub fn objc_allocateClassPair(superclass: Id, name: *const c_char, extra: usize) -> Id;
     pub fn class_addMethod(cls: Id, sel: Sel, imp: *const c_void, types: *const c_char) -> bool;
     pub fn objc_registerClassPair(cls: Id);
+    pub fn class_getMethodImplementation(cls: Id, sel: Sel) -> *const c_void;
     pub fn objc_autoreleasePoolPush() -> *mut c_void;
     pub fn objc_autoreleasePoolPop(pool: *mut c_void);
 }

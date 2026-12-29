@@ -526,3 +526,129 @@ pub fn download(id: &str) -> Result<(String, u32), String> {
     let duration = download_to(id, &path)?;
     Ok((path.to_string_lossy().into_owned(), duration))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_durations() {
+        assert_eq!(parse_dur("4:09"), Some(249));
+        assert_eq!(parse_dur("1:02:03"), Some(3723));
+        assert_eq!(parse_dur(" 0:30 "), Some(30));
+        // Без двоеточия это не длительность, а, например, год альбома.
+        assert_eq!(parse_dur("2019"), None);
+        assert_eq!(parse_dur("Album"), None);
+        assert_eq!(parse_dur("4:xx"), None);
+    }
+
+    #[test]
+    fn sha1_matches_known_vectors() {
+        assert_eq!(sha1_hex("abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
+        assert_eq!(sha1_hex(""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+    }
+
+    #[test]
+    fn thumb_is_resized_or_falls_back_to_video_frame() {
+        let item = json!({ "thumbnail": { "thumbnails": [
+            { "url": "https://lh3.example/a=w60-h60" },
+            { "url": "https://lh3.example/a=w544-h544-l90-rj" },
+        ] } });
+        assert_eq!(thumb(&item, "vid"), "https://lh3.example/a=w120-h120-l90-rj");
+        assert_eq!(thumb(&json!({}), "vid"), "https://i.ytimg.com/vi/vid/mqdefault.jpg");
+        assert_eq!(thumb(&json!({}), ""), "");
+    }
+
+    fn text(s: &str) -> Value {
+        json!({ "runs": [{ "text": s }] })
+    }
+
+    fn list_row(video: Option<&str>, title: &str, info: &str, fixed: Option<&str>) -> Value {
+        let mut r = json!({
+            "flexColumns": [
+                { "musicResponsiveListItemFlexColumnRenderer": { "text": text(title) } },
+                { "musicResponsiveListItemFlexColumnRenderer": { "text": text(info) } },
+            ],
+        });
+        match video {
+            Some(id) => r["playlistItemData"] = json!({ "videoId": id }),
+            None => r["navigationEndpoint"] = json!({ "browseEndpoint": { "browseId": "UCartist" } }),
+        }
+        if let Some(f) = fixed {
+            r["fixedColumns"] = json!([{ "musicResponsiveListItemFixedColumnRenderer": { "text": text(f) } }]);
+        }
+        json!({ "musicResponsiveListItemRenderer": r })
+    }
+
+    #[test]
+    fn walk_flattens_shelves_into_rows() {
+        let mut liked = list_row(Some("v1"), "Song", "Artist • Album • 4:09", None);
+        liked["musicResponsiveListItemRenderer"]["menu"] = json!({ "likeStatus": "LIKE" });
+        let page = json!({ "contents": [
+            { "musicShelfRenderer": {
+                "title": text("Songs"),
+                "contents": [
+                    liked,
+                    list_row(Some("v2"), "Other", "Band", Some("1:02:03")),
+                    list_row(None, "Artist", "1M subscribers", None),
+                ],
+            } },
+            { "musicCarouselShelfRenderer": {
+                "header": { "musicCarouselShelfBasicHeaderRenderer": { "title": text("Albums") } },
+                "contents": [
+                    { "musicTwoRowItemRenderer": {
+                        "title": text("LP"), "subtitle": text("2019"),
+                        "navigationEndpoint": { "browseEndpoint": { "browseId": "MPREb_1" } },
+                    } },
+                    { "musicTwoRowItemRenderer": {
+                        "title": text("Mix"), "subtitle": text("Playlist"),
+                        "navigationEndpoint": { "watchPlaylistEndpoint": { "playlistId": "PL1" } },
+                    } },
+                    { "musicTwoRowItemRenderer": {
+                        "title": text("Single"), "subtitle": text("Someone"),
+                        "navigationEndpoint": { "watchEndpoint": { "videoId": "v3" } },
+                    } },
+                ],
+            } },
+        ] });
+        let mut rows = Vec::new();
+        walk(&page, &mut rows);
+        let seen: Vec<String> = rows
+            .iter()
+            .map(|r| match r {
+                Row::Header(t) => format!("H:{t}"),
+                Row::Track(t) => format!("T:{}:{}:{}:{}:{}", t.id, t.title, t.artist, t.dur, t.liked),
+                Row::Link { id, title, sub, .. } => format!("L:{id}:{title}:{sub}"),
+                _ => "?".into(),
+            })
+            .collect();
+        assert_eq!(seen, [
+            "H:Songs",
+            "T:v1:Song:Artist:249:true",
+            "T:v2:Other:Band:3723:false",
+            "L:UCartist:Artist:1M subscribers",
+            "H:Albums",
+            "L:MPREb_1:LP:2019",
+            "L:VLPL1:Mix:Playlist",
+            "T:v3:Single:Someone:0:false",
+        ]);
+    }
+
+    #[test]
+    fn finds_continuation_in_both_layouts() {
+        let new = json!({ "a": [{ "continuationEndpoint": { "continuationCommand": { "token": "T1" } } }] });
+        assert_eq!(continuation(&new).as_deref(), Some("T1"));
+        let old = json!({ "continuations": [{ "nextContinuationData": { "continuation": "T2" } }] });
+        assert_eq!(continuation(&old).as_deref(), Some("T2"));
+        assert_eq!(continuation(&json!({ "contents": [] })), None);
+    }
+
+    #[test]
+    fn collections_are_playlists_albums_and_liked() {
+        assert!(is_collection("VLPL123"));
+        assert!(is_collection("MPREb_abc"));
+        assert!(is_collection("FEmusic_liked_videos"));
+        assert!(!is_collection("UCartist"));
+        assert!(!is_collection("FEmusic_home"));
+    }
+}

@@ -71,8 +71,8 @@ right-click it and choose Open.
 
 | Key | Action |
 |---|---|
-| ⌘P | Play / pause |
-| ⌘N / ⌘B | Next / previous |
+| Space (or ⌘P) | Play / pause |
+| ⌘→ / ⌘← (or ⌘N / ⌘B) | Next / previous |
 | ⌘S | Shuffle |
 | ⌘R | Repeat: off → queue → one track |
 | ⌘E | Equalizer |
@@ -137,7 +137,7 @@ The long version is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 - macOS only.
 - It relies on an unofficial API and on `yt-dlp`, so it can break when YouTube changes things.
-- Not there yet: adding tracks to playlists, lyrics, history, searching for albums and artists.
+- Not there yet: adding tracks to playlists, history, searching for albums and artists.
 - Offline copies are for your own listening on this Mac; respect the rights of the artists.
 
 ## Contributing

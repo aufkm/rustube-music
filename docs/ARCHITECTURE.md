@@ -1,6 +1,6 @@
 # Architecture
 
-RusTube Music is about 3,300 lines of Rust in six files. There is no GUI framework,
+RusTube Music is about 3,800 lines of Rust in six files. There is no GUI framework,
 no async runtime and no Objective-C bindings crate. The only dependency is `serde_json`.
 
 ```

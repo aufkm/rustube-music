@@ -1731,10 +1731,64 @@ fn submenu(main_menu: Id, title: &str, items: &[(&str, &CStr, &str)]) {
     let menu = msg![Id; msg![Id; cls(c"NSMenu"), c"alloc"], c"initWithTitle:", ns(title) => Id];
     msg![(); holder, c"setSubmenu:", menu => Id];
     for &(name, action, key) in items {
-        let item = msg![Id; msg![Id; cls(c"NSMenuItem"), c"alloc"], c"initWithTitle:action:keyEquivalent:",
-            ns(name) => Id, sel(action) => Sel, ns(key) => Id];
-        msg![(); menu, c"addItem:", item => Id];
+        // Через «|» — запасное сочетание: оно работает, но в меню не показывается.
+        for (n, key) in key.split('|').enumerate() {
+            // Пробел — без ⌘; стрелки — служебные символы AppKit.
+            let (key, bare) = match key {
+                "space" => (" ", true),
+                "right" => ("\u{f703}", false),
+                "left" => ("\u{f702}", false),
+                k => (k, false),
+            };
+            let item = msg![Id; msg![Id; cls(c"NSMenuItem"), c"alloc"], c"initWithTitle:action:keyEquivalent:",
+                ns(name) => Id, sel(action) => Sel, ns(key) => Id];
+            if bare {
+                msg![(); item, c"setKeyEquivalentModifierMask:", 0 => usize];
+            }
+            if matches!(key, " " | "\u{f703}" | "\u{f702}") {
+                msg![(); item, c"setTag:", TYPING_KEY => isize];
+            }
+            if n > 0 {
+                msg![(); item, c"setHidden:", true => bool];
+                msg![(); item, c"setAllowsKeyEquivalentWhenHidden:", true => bool];
+            }
+            msg![(); menu, c"addItem:", item => Id];
+        }
     }
+}
+
+/// Пробел — пауза. До окна клавиша доходит, только если её никто не обработал,
+/// так что в поле поиска пробел остаётся пробелом. Остальное — как у обычного окна.
+extern "C" fn window_key_down(this: Id, cmd: Sel, event: Id) {
+    const MODIFIERS: usize = (1 << 18) | (1 << 19) | (1 << 20); // ⌃ ⌥ ⌘
+    let plain = msg![usize; event, c"modifierFlags"] & MODIFIERS == 0;
+    if plain && from_ns(msg![Id; event, c"charactersIgnoringModifiers"]) == " " {
+        if !msg![bool; event, c"isARepeat"] {
+            toggle();
+        }
+        return;
+    }
+    let default: extern "C" fn(Id, Sel, Id) =
+        unsafe { std::mem::transmute(class_getMethodImplementation(cls(c"NSWindow"), cmd)) };
+    default(this, cmd, event);
+}
+
+/// Метка пунктов меню, чьи клавиши нужны и при наборе текста (пробел, ⌘→, ⌘←).
+const TYPING_KEY: isize = 1;
+
+/// Такие пункты выключены, пока идёт ввод текста (поиск) или открыто другое окно (вход в аккаунт):
+/// выключенный пункт клавишу не перехватывает, и она доходит до поля ввода.
+extern "C" fn validate_menu_item(_: Id, _: Sel, item: Id) -> bool {
+    if msg![isize; item, c"tag"] != TYPING_KEY {
+        return true;
+    }
+    let Some(ui) = UI.get() else { return false };
+    let key_window = msg![Id; msg![Id; cls(c"NSApplication"), c"sharedApplication"], c"keyWindow"];
+    if key_window != ui.window {
+        return false;
+    }
+    let responder = msg![Id; ui.window, c"firstResponder"];
+    !msg![bool; responder, c"isKindOfClass:", cls(c"NSText") => Id]
 }
 
 /// Маски автоподгонки: 1 — плавающий левый край, 2 — тянется по ширине, 8 — плавающий низ, 16 — по высоте.
@@ -1807,6 +1861,7 @@ fn main() {
     let add = |name: &CStr, imp: *const c_void, types: &CStr| add_method(class, name, imp, types);
     let (v, q) = (c"v@:@", c"q@:@");
     add(c"applicationShouldTerminateAfterLastWindowClosed:", quit_after_last_window as *const c_void, c"B@:@");
+    add(c"validateMenuItem:", validate_menu_item as *const c_void, c"B@:@");
     add(c"numberOfRowsInTableView:", row_count as *const c_void, q);
     add(c"tableView:objectValueForTableColumn:row:", row_value as *const c_void, c"@@:@@q");
     add(c"tableView:heightOfRow:", row_height as *const c_void, c"d@:@q");
@@ -1872,9 +1927,9 @@ fn main() {
         (tr("Выбрать всё", "Select All"), c"selectAll:", "a"),
     ]);
     submenu(menu, tr("Управление", "Controls"), &[
-        (tr("Пауза / Играть", "Play / Pause"), c"onPlayPause:", "p"),
-        (tr("Следующий", "Next"), c"onNext:", "n"),
-        (tr("Предыдущий", "Previous"), c"onPrev:", "b"),
+        (tr("Пауза / Играть", "Play / Pause"), c"onPlayPause:", "space|p"),
+        (tr("Следующий", "Next"), c"onNext:", "right|n"),
+        (tr("Предыдущий", "Previous"), c"onPrev:", "left|b"),
         (tr("Перемешать", "Shuffle"), c"onShuffle:", "s"),
         (tr("Повтор", "Repeat"), c"onRepeat:", "r"),
         (tr("Эквалайзер", "Equalizer"), c"onEqToggle:", "e"),
@@ -1894,7 +1949,10 @@ fn main() {
 
     // Окно: содержимое на всю высоту, под ним — системное размытие того, что позади окна.
     let frame = Rect { x: 0.0, y: 0.0, w: 420.0, h: 680.0 };
-    let window = msg![Id; msg![Id; cls(c"NSWindow"), c"alloc"], c"initWithContentRect:styleMask:backing:defer:",
+    let window_class = unsafe { objc_allocateClassPair(cls(c"NSWindow"), c"RTMWindow".as_ptr(), 0) };
+    add_method(window_class, c"keyDown:", window_key_down as *const c_void, c"v@:@");
+    unsafe { objc_registerClassPair(window_class) };
+    let window = msg![Id; msg![Id; window_class, c"alloc"], c"initWithContentRect:styleMask:backing:defer:",
         frame => Rect, 15 | (1 << 15) => usize, 2 => usize, false => bool];
     msg![(); window, c"setTitle:", ns(APP) => Id];
     msg![(); window, c"setTitlebarAppearsTransparent:", true => bool];
@@ -2025,15 +2083,24 @@ fn main() {
 
     // Верхняя панель (под прозрачным заголовком окна): вкладки, «назад», поиск.
     let (_, top) = glass_panel(root, Rect { x: 8.0, y: h - 108.0, w: pw, h: 76.0 }, 2 | 8, 18.0);
+    // Вкладки — значками; название видно во всплывающей подсказке и читается VoiceOver.
     let names = [
-        ns(tr("Главная", "Home")),
-        ns(tr("Поиск", "Search")),
-        ns(tr("Медиатека", "Library")),
-        ns(tr("Очередь", "Queue")),
+        ("house.fill", tr("Главная", "Home")),
+        ("magnifyingglass", tr("Поиск", "Search")),
+        ("music.note.list", tr("Медиатека", "Library")),
+        ("list.bullet", tr("Очередь", "Queue")),
     ];
-    let labels = msg![Id; cls(c"NSArray"), c"arrayWithObjects:count:", names.as_ptr() => *const Id, names.len() => usize];
-    let tabs = msg![Id; cls(c"NSSegmentedControl"), c"segmentedControlWithLabels:trackingMode:target:action:",
-        labels => Id, 0 => usize, delegate => Id, sel(c"onTab:") => Sel];
+    let icons = names.map(|(icon, name)| {
+        let image = symbol(icon);
+        msg![(); image, c"setAccessibilityDescription:", ns(name) => Id];
+        image
+    });
+    let images = msg![Id; cls(c"NSArray"), c"arrayWithObjects:count:", icons.as_ptr() => *const Id, icons.len() => usize];
+    let tabs = msg![Id; cls(c"NSSegmentedControl"), c"segmentedControlWithImages:trackingMode:target:action:",
+        images => Id, 0 => usize, delegate => Id, sel(c"onTab:") => Sel];
+    for (i, (_, name)) in names.iter().enumerate() {
+        msg![(); tabs, c"setToolTip:forSegment:", ns(name) => Id, i as isize => isize];
+    }
     place(top, tabs, Rect { x: 10.0, y: 42.0, w: pw - 20.0, h: 24.0 }, 2);
     let back = button(top, "chevron.left", c"onBack:", Rect { x: 6.0, y: 8.0, w: 28.0, h: 28.0 }, 0);
     let search = msg![Id; cls(c"NSSearchField"), c"new"];
