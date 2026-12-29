@@ -25,8 +25,11 @@ Measured on the author's Mac (Apple Silicon, macOS 26). Your numbers will differ
 - **Instant start** — a track begins playing right away and is swapped to the full file without a gap
 - **Offline** — save a playlist, an album or a single track to disk and play it with no network
 - **Now Playing page** — big cover, title and what's up next
+- **Lyrics** — shown in place of the cover on the Now Playing page
+- **Audio quality switch** — 128 kbps AAC, or 48 kbps to save data
 - **10-band equalizer** with presets, applied to the actual audio
-- **Its own shuffle** — a fair random order that also keeps one artist from playing twice in a row
+- **Its own shuffle** — a fair random order over the *whole* playlist that spreads each artist evenly
+  and pushes what you heard recently to the back
 - **Repeat** (queue or one track), **likes**, queue view
 - **Liquid Glass** floating panels on macOS 26, translucent blurred window
 - **Media keys** and the system Now Playing widget
@@ -69,6 +72,7 @@ right-click it and choose Open.
 | ⌘E | Equalizer |
 | ⌘L | Like |
 | ⌘I | Now Playing page |
+| ⌘T | Lyrics |
 | ⌘D | Download the current track for offline |
 | ⇧⌘D | Download the open playlist or album for offline |
 | ⌘[ | Back |

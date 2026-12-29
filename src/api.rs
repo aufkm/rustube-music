@@ -12,6 +12,7 @@ pub struct Track {
     pub artist: String,
     pub dur: u32, // секунды, 0 — неизвестно
     pub thumb: String,
+    pub liked: bool, // отмечен «Нравится» в аккаунте
 }
 
 /// Строка списка на любой странице.
@@ -138,7 +139,9 @@ pub fn quick_stream(id: &str) -> Option<String> {
     let bytes = http("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", &headers, Some(body.to_string().as_bytes()))?;
     let resp: Value = serde_json::from_slice(&bytes).ok()?;
     let formats = resp["streamingData"]["adaptiveFormats"].as_array()?;
-    let url = formats.iter().find(|f| f["itag"] == 140)?["url"].as_str()?;
+    // Тот же формат, что потом скачает yt-dlp: иначе переход на полный файл был бы слышен.
+    let itag = if low_quality() { 139 } else { 140 };
+    let url = formats.iter().find(|f| f["itag"] == itag)?["url"].as_str()?;
     let head = http(url, &[("User-Agent", IOS_UA.to_string()), ("Range", "bytes=0-1048575".to_string())], None)?;
     if head.len() < 64 * 1024 {
         return None;
@@ -228,6 +231,20 @@ fn thumb(item: &Value, id: &str) -> String {
     }
 }
 
+/// Стоит ли у элемента отметка «Нравится».
+fn is_liked(item: &Value) -> bool {
+    let mut found = Vec::new();
+    collect(item, "likeStatus", &mut found);
+    found.iter().any(|s| s.as_str() == Some("LIKE"))
+}
+
+/// Экономное качество: 48 кбит/с (HE-AAC) вместо 128 кбит/с (AAC).
+pub static LOW_QUALITY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn low_quality() -> bool {
+    LOW_QUALITY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Строка-список: трек либо ссылка (например, исполнитель в медиатеке).
 fn list_item(r: &Value) -> Option<Row> {
     let col = |i: usize| runs_text(&r["flexColumns"][i]["musicResponsiveListItemFlexColumnRenderer"]["text"]);
@@ -246,6 +263,7 @@ fn list_item(r: &Value) -> Option<Row> {
         artist: parts.first().unwrap_or(&"").to_string(),
         dur,
         thumb: thumb(r, id),
+        liked: is_liked(r),
     }))
 }
 
@@ -257,7 +275,7 @@ fn tile(r: &Value) -> Option<Row> {
         return Some(Row::Link { id: id.to_string(), title, sub, thumb: thumb(r, "") });
     }
     if let Some(id) = nav["watchEndpoint"]["videoId"].as_str() {
-        return Some(Row::Track(Track { id: id.to_string(), title, artist: sub, dur: 0, thumb: thumb(r, id) }));
+        return Some(Row::Track(Track { id: id.to_string(), title, artist: sub, dur: 0, thumb: thumb(r, id), liked: is_liked(r) }));
     }
     let id = nav["watchPlaylistEndpoint"]["playlistId"].as_str()?;
     Some(Row::Link { id: format!("VL{id}"), title, sub, thumb: thumb(r, "") })
@@ -351,10 +369,24 @@ pub fn radio(id: &str) -> Option<Vec<Track>> {
                 artist: p["shortBylineText"]["runs"][0]["text"].as_str().unwrap_or("").to_string(),
                 dur: parse_dur(&runs_text(&p["lengthText"])).unwrap_or(0),
                 thumb: thumb(p, id),
+                liked: is_liked(p),
             })
         })
         .collect();
     Some(tracks)
+}
+
+/// Текст песни (если YouTube Music его знает).
+pub fn lyrics(id: &str) -> Option<String> {
+    let resp = innertube("next", json!({"videoId": id}))?;
+    let mut ids = Vec::new();
+    collect(&resp, "browseId", &mut ids);
+    let page_id = ids.iter().filter_map(|v| v.as_str()).find(|s| s.starts_with("MPLY"))?;
+    let page = innertube("browse", json!({"browseId": page_id}))?;
+    let mut shelves = Vec::new();
+    collect(&page, "musicDescriptionShelfRenderer", &mut shelves);
+    let text = runs_text(&shelves.first()?["description"]);
+    (!text.is_empty()).then_some(text)
 }
 
 /// Поставить или снять «Нравится».
@@ -375,7 +407,8 @@ pub fn download_to(id: &str, dest: &std::path::Path) -> Result<u32, String> {
     let partial = dest.with_extension("download");
     let out = Command::new(ytdlp)
         .env("PATH", TOOLS_PATH)
-        .args(["-f", "140/bestaudio[ext=m4a]/18", "--fixup", "never", "--no-part", "--no-playlist"])
+        .args(["-f", if low_quality() { "139/140/bestaudio[ext=m4a]/18" } else { "140/bestaudio[ext=m4a]/18" }])
+        .args(["--fixup", "never", "--no-part", "--no-playlist"])
         .args(["--no-warnings", "-q", "--no-progress", "--no-simulate", "--print", "%(duration)s", "-o"])
         .arg(&partial)
         .arg(format!("https://music.youtube.com/watch?v={id}"))

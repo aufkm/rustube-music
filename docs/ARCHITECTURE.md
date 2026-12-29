@@ -82,9 +82,28 @@ A pre-gain proportional to the largest boost prevents clipping.
 
 ## Shuffle
 
-Not the playlist order YouTube returns. It is a Fisher–Yates permutation driven by a xorshift
-generator, followed by a pass that moves tracks apart when the same artist would play twice in a
-row. Turning shuffle off restores the original order around the current track.
+Not the playlist order YouTube returns (`shuffle_tracks` in `main.rs`, covered by a unit test):
+
+1. A Fisher–Yates permutation driven by the system generator (`arc4random_uniform`).
+2. Each artist's tracks are placed evenly along the queue with a random phase and a little jitter,
+   so one artist never comes in a clump.
+3. Tracks played recently (the last 300 are remembered for the session) go to the back.
+4. Any same-artist neighbours that remain are moved apart.
+
+Long playlists load in pages of 100; pages that arrive after playback started are mixed into the
+unplayed part of the queue, so the shuffle covers the whole playlist. With repeat on, every new
+round gets a new order. Turning shuffle off restores the original order around the current track.
+
+## Quick start handover
+
+The first megabyte plays on one `AVPlayer` while the full file downloads. The second player is then
+started with `setRate:time:atHostTime:` so that it is at the same position at the same host-clock
+instant, and the first one is dropped at that instant — no gap and no repeated fragment.
+
+## Lyrics
+
+`next` returns a lyrics tab id (`MPLY…`); `browse` on it returns the text. Loaded on demand, once
+per track.
 
 ## Sign-in (`login.rs`)
 

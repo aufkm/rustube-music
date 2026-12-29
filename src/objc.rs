@@ -36,7 +36,7 @@ pub struct CMTime {
 
 impl CMTime {
     pub fn from_secs(s: f64) -> Self {
-        CMTime { value: (s * 1000.0) as i64, timescale: 1000, flags: 1, epoch: 0 }
+        CMTime { value: (s * 1_000_000.0) as i64, timescale: 1_000_000, flags: 1, epoch: 0 }
     }
     /// Секунды; 0 для невалидного/неопределённого времени.
     pub fn secs(self) -> f64 {
@@ -60,6 +60,12 @@ unsafe extern "C" {
 #[link(name = "AVFoundation", kind = "framework")]
 unsafe extern "C" {
     pub static AVPlayerItemDidPlayToEndTimeNotification: Id;
+}
+
+#[link(name = "CoreMedia", kind = "framework")]
+unsafe extern "C" {
+    pub fn CMClockGetHostTimeClock() -> *mut c_void;
+    pub fn CMClockGetTime(clock: *mut c_void) -> CMTime;
 }
 
 #[link(name = "MediaPlayer", kind = "framework")]

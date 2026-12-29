@@ -8,7 +8,7 @@ mod offline;
 
 use api::{Row, Track};
 use objc::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, c_void};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -51,6 +51,10 @@ struct Ui {
     np_artist: Id,
     np_next: Id,
     np_save: Id,
+    np_like: Id,
+    np_lyrics: Id,
+    np_text: Id,
+    np_lyrics_btn: Id,
     /// Два плеера: активный играет, запасной готовит полный поток для бесшовной подмены.
     players: [Id; 2],
     delegate: Id,
@@ -65,6 +69,23 @@ static SHOWN_ROWS: AtomicU64 = AtomicU64::new(u64::MAX);
 static SHOWN_COVER: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static REDRAW_PENDING: AtomicBool = AtomicBool::new(false);
 static NP_OPEN: AtomicBool = AtomicBool::new(false);
+static LYRICS_OPEN: AtomicBool = AtomicBool::new(false);
+static SHOWN_LYRICS: AtomicU64 = AtomicU64::new(u64::MAX);
+
+unsafe extern "C" {
+    fn arc4random() -> u32;
+    fn arc4random_uniform(bound: u32) -> u32;
+}
+
+/// Случайное число от 0 до n-1 из системного генератора.
+fn rnd(n: usize) -> usize {
+    if n < 2 { 0 } else { unsafe { arc4random_uniform(n as u32) as usize } }
+}
+
+/// Случайное число от 0 до 1.
+fn rnd_unit() -> f64 {
+    unsafe { arc4random() as f64 / 4_294_967_296.0 }
+}
 static SHOWN_BIG_COVER: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 
 fn ui() -> &'static Ui {
@@ -100,7 +121,13 @@ struct State {
     volume: f64,
     want: Option<String>,    // id трека, который ждёт скачивания
     interim: Option<String>, // id трека, который пока играет со своего начала (быстрый старт)
-    handover: Option<f64>,   // позиция, на которой запасной плеер подменит активный
+    handover: Option<f64>,   // идёт подмена активного плеера запасным
+    switch_at: Option<std::time::Instant>, // момент, когда запасной плеер заиграет в такт активному
+    queue_page: Option<u64>, // страница-плейлист, из которой набрана очередь (пока она догружается)
+    heard: VecDeque<String>, // что играло недавно: при перемешивании такие треки уходят в конец
+    lyrics_id: String,       // для какого трека загружен текст
+    lyrics: String,
+    lyrics_ver: u64,
     start_at: Option<f64>,   // с какой секунды начать, когда поток будет готов
     files: HashMap<String, String>, // id -> скачанный файл трека
     durations: HashMap<String, u32>, // id -> точная длительность скачанного трека
@@ -433,7 +460,7 @@ fn start(path: &str) {
 /// Трек скачан целиком, а его начало уже играет: запасной плеер встаёт на паузу чуть впереди
 /// текущей позиции и включается ровно в тот момент, когда активный до неё дойдёт.
 fn begin_handover(path: &str) {
-    let target = msg![CMTime; player(), c"currentTime"].secs() + 2.5;
+    let target = msg![CMTime; player(), c"currentTime"].secs() + 0.5;
     let b = standby();
     msg![(); b, c"replaceCurrentItemWithPlayerItem:", make_item(path) => Id];
     msg![(); b, c"pause"];
@@ -441,62 +468,73 @@ fn begin_handover(path: &str) {
     st().handover = Some(target);
     stop_handover_timer();
     let timer = msg![Id; cls(c"NSTimer"), c"scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:",
-        0.02 => f64, ui().delegate => Id, sel(c"onHandover:") => Sel, null_mut() => Id, true => bool];
+        0.01 => f64, ui().delegate => Id, sel(c"onHandover:") => Sel, null_mut() => Id, true => bool];
     HANDOVER_TIMER.store(timer, Relaxed);
 }
 
+/// Подмена плееров без щелчка: запасному назначается точный момент по системным часам,
+/// в который он должен оказаться на той же позиции, что и активный. В этот момент оба
+/// играют один и тот же звук в такт, и активный просто выключается.
 extern "C" fn on_handover(_: Id, _: Sel, _: Id) {
-    let (target, playing) = {
+    let (active, playing, switch_at) = {
         let s = st();
-        match s.handover {
-            Some(target) => (target, s.playing),
-            None => {
-                drop(s);
-                stop_handover_timer();
-                return;
+        (s.handover.is_some(), s.playing, s.switch_at)
+    };
+    if !active {
+        stop_handover_timer();
+        return;
+    }
+    let (a, b) = (player(), standby());
+    let swap = |keep_playing: bool| {
+        if !keep_playing {
+            msg![(); b, c"pause"];
+        }
+        clear_player(a);
+        ACTIVE.store(1 - ACTIVE.load(Relaxed), Relaxed);
+        {
+            let mut s = st();
+            s.handover = None;
+            s.switch_at = None;
+            s.interim = None;
+        }
+        stop_handover_timer();
+        update_now_playing();
+    };
+    if let Some(at) = switch_at {
+        if std::time::Instant::now() >= at {
+            swap(playing);
+            if debug() {
+                eprintln!("handover done at {:.2}", msg![CMTime; player(), c"currentTime"].secs());
             }
         }
-    };
-    let (a, b) = (player(), standby());
+        return;
+    }
     let item = msg![Id; b, c"currentItem"];
     let status = if item.is_null() { 2 } else { msg![isize; item, c"status"] };
     if status == 2 {
-        // Полный поток не открылся: доигрываем, что есть.
-        st().handover = None;
+        // Скачанный файл не открылся: доигрываем, что есть.
+        {
+            let mut s = st();
+            s.handover = None;
+            s.switch_at = None;
+        }
         stop_handover_timer();
         clear_player(b);
         return;
     }
-    let ready = status == 1 && msg![bool; item, c"isPlaybackLikelyToKeepUp"];
-    let cur = msg![CMTime; a, c"currentTime"].secs();
-    if playing && cur < target - 0.02 {
-        return; // ещё не дошли до точки подмены
+    if status != 1 || !msg![bool; item, c"isPlaybackLikelyToKeepUp"] {
+        return; // запасной плеер ещё готовится
     }
-    if !ready {
-        // Не успел подготовиться — переносим точку подмены дальше.
-        if playing {
-            seek_exact(b, cur + 1.5);
-            st().handover = Some(cur + 1.5);
-        }
+    if !playing {
+        seek_exact(b, msg![CMTime; a, c"currentTime"].secs());
+        swap(false);
         return;
     }
-    if playing {
-        msg![(); b, c"play"];
-    } else {
-        seek_exact(b, cur);
-    }
-    clear_player(a);
-    ACTIVE.store(1 - ACTIVE.load(Relaxed), Relaxed);
-    {
-        let mut s = st();
-        s.handover = None;
-        s.interim = None;
-    }
-    stop_handover_timer();
-    update_now_playing();
-    if debug() {
-        eprintln!("handover at {cur:.2} (target {target:.2})");
-    }
+    const LEAD: f64 = 0.3;
+    let (now, position) = unsafe { (CMClockGetTime(CMClockGetHostTimeClock()), msg![CMTime; a, c"currentTime"].secs()) };
+    let start = CMTime { value: now.value + (LEAD * now.timescale as f64) as i64, ..now };
+    msg![(); b, c"setRate:time:atHostTime:", 1.0 => f32, CMTime::from_secs(position + LEAD) => CMTime, start => CMTime];
+    st().switch_at = Some(std::time::Instant::now() + std::time::Duration::from_secs_f64(LEAD));
 }
 
 fn play_index(i: usize) {
@@ -506,6 +544,11 @@ fn play_index(i: usize) {
             return;
         }
         let id = s.queue[i].id.clone();
+        s.heard.retain(|h| *h != id);
+        s.heard.push_back(id.clone());
+        if s.heard.len() > 300 {
+            s.heard.pop_front();
+        }
         if s.file(&id).is_none() && offline::has(&id) {
             // Офлайн-копия: играет сразу и без сети.
             s.files.insert(id.clone(), offline::path(&id).to_string_lossy().into_owned());
@@ -522,6 +565,7 @@ fn play_index(i: usize) {
         s.playing = true;
         s.interim = None;
         s.handover = None;
+        s.switch_at = None;
         s.start_at = None;
         s.quick.clear();
         s.failed.remove(&id);
@@ -549,6 +593,7 @@ fn start_radio(t: Track) {
         let mut s = st();
         s.radio_gen += 1;
         s.queue = vec![t.clone()];
+        s.queue_page = None;
         s.unshuffled = None;
         s.touch(false);
         (t.id, s.radio_gen)
@@ -559,6 +604,9 @@ fn start_radio(t: Track) {
             let mut s = st();
             if s.radio_gen == generation {
                 for t in tracks.unwrap_or_default() {
+                    if t.liked {
+                        s.liked.insert(t.id.clone());
+                    }
                     if !s.queue.iter().any(|q| q.id == t.id) {
                         s.queue.push(t);
                     }
@@ -571,27 +619,68 @@ fn start_radio(t: Track) {
     play_index(0);
 }
 
-/// Собственное перемешивание: честная случайная перестановка (Фишер — Йетс),
-/// после которой треки одного исполнителя по возможности разводятся, чтобы не шли подряд.
-fn shuffle_tracks(tracks: &mut [Track]) {
-    let mut x = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0x9E37_79B9_7F4A_7C15, |d| d.as_nanos() as u64)
-        | 1;
-    let mut next = || {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        x
-    };
-    for i in (1..tracks.len()).rev() {
-        tracks.swap(i, (next() % (i as u64 + 1)) as usize);
+/// Собственное перемешивание.
+/// 1. Честная случайная перестановка (Фишер — Йетс) на системном генераторе случайных чисел.
+/// 2. Треки каждого исполнителя расставляются по очереди равномерно, со случайным сдвигом
+///    и небольшим разбросом: один исполнитель не идёт пачкой, но и узора не слышно.
+/// 3. То, что играло недавно, уходит во вторую половину очереди.
+fn shuffle_tracks(tracks: &mut [Track], heard: &VecDeque<String>) {
+    let n = tracks.len();
+    if n < 2 {
+        return;
     }
+    for i in (1..n).rev() {
+        tracks.swap(i, rnd(i + 1));
+    }
+    let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, t) in tracks.iter().enumerate() {
+        let artist = t.artist.trim().to_lowercase();
+        groups.entry(if artist.is_empty() { t.id.clone() } else { artist }).or_default().push(i);
+    }
+    let mut key = vec![0.0f64; n];
+    for members in groups.values() {
+        let count = members.len() as f64;
+        let phase = rnd_unit() / count;
+        for (j, &i) in members.iter().enumerate() {
+            key[i] = phase + (j as f64 + (rnd_unit() - 0.5) * 0.4) / count;
+        }
+    }
+    let recent: HashSet<&str> = heard.iter().rev().take(n / 2).map(|s| s.as_str()).collect();
+    for (i, t) in tracks.iter().enumerate() {
+        if recent.contains(t.id.as_str()) {
+            key[i] += 10.0; // заведомо дальше любого свежего трека
+        }
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|a, b| key[*a].total_cmp(&key[*b]));
+    let sorted: Vec<Track> = order.into_iter().map(|i| tracks[i].clone()).collect();
+    tracks.clone_from_slice(&sorted);
+    // 4. Оставшихся соседей одного исполнителя разводим, не смешивая свежее с недавно игравшим.
+    let fresh = tracks.iter().filter(|t| !recent.contains(t.id.as_str())).count();
+    drop(recent);
+    let (head, tail) = tracks.split_at_mut(fresh);
+    separate_artists(head);
+    separate_artists(tail);
+}
+
+fn same_artist(a: &Track, b: &Track) -> bool {
+    let (x, y) = (a.artist.trim(), b.artist.trim());
+    !x.is_empty() && x.to_lowercase() == y.to_lowercase()
+}
+
+/// Если два трека одного исполнителя оказались рядом, второй меняется местами с ближайшим
+/// чужим треком дальше по списку, а если таких уже нет — переставляется назад, между чужими.
+fn separate_artists(tracks: &mut [Track]) {
     for i in 1..tracks.len() {
-        if tracks[i].artist == tracks[i - 1].artist {
-            if let Some(j) = (i + 1..tracks.len()).find(|&j| tracks[j].artist != tracks[i - 1].artist) {
-                tracks.swap(i, j);
-            }
+        if !same_artist(&tracks[i], &tracks[i - 1]) {
+            continue;
+        }
+        if let Some(j) = (i + 1..tracks.len()).find(|&j| !same_artist(&tracks[j], &tracks[i - 1])) {
+            tracks[i..=j].rotate_right(1);
+        } else if let Some(p) = (0..i).find(|&p| {
+            !same_artist(&tracks[p], &tracks[i]) && (p == 0 || !same_artist(&tracks[p - 1], &tracks[i]))
+        }) {
+            tracks[p..=i].rotate_right(1);
         }
     }
 }
@@ -608,11 +697,13 @@ fn play_collection(row: usize) {
         let mut pos = rows[..row].iter().filter_map(track).count();
         let mut tracks: Vec<Track> = rows.iter().filter_map(track).collect();
         s.unshuffled = None;
+        // Плейлист может ещё догружаться: остальные треки попадут в очередь по мере загрузки.
+        s.queue_page = s.stacks.get(s.tab).and_then(|stack| stack.last()).map(|p| p.id);
         if s.shuffle && pos < tracks.len() {
             // Выбранный трек играет первым, остальные — в случайном порядке.
             s.unshuffled = Some(tracks.clone());
             let chosen = tracks.remove(pos);
-            shuffle_tracks(&mut tracks);
+            shuffle_tracks(&mut tracks, &s.heard);
             tracks.insert(0, chosen);
             pos = 0;
         }
@@ -633,7 +724,8 @@ fn toggle_shuffle() {
             let from = if s.started { s.pos + 1 } else { 0 };
             if from < s.queue.len() {
                 s.unshuffled = Some(s.queue.clone());
-                shuffle_tracks(&mut s.queue[from..]);
+                let s = &mut *s;
+                shuffle_tracks(&mut s.queue[from..], &s.heard);
             }
         } else if let Some(original) = s.unshuffled.take() {
             let current = s.current().map(|t| t.id.clone());
@@ -654,10 +746,21 @@ fn advance(auto: bool) {
         eprintln!("advance auto={auto}");
     }
     let (repeat, next) = {
-        let s = st();
+        let mut s = st();
         let next = if s.pos + 1 < s.queue.len() {
             Some(s.pos + 1)
         } else if s.repeat == 1 && !s.queue.is_empty() {
+            if s.shuffle && s.queue.len() > 2 {
+                // Новый круг — новый порядок, и не с только что игравшего трека.
+                let last = s.queue[s.pos].id.clone();
+                let s = &mut *s;
+                shuffle_tracks(&mut s.queue, &VecDeque::new());
+                if s.queue[0].id == last {
+                    let j = 1 + rnd(s.queue.len() - 1);
+                    s.queue.swap(0, j);
+                }
+                s.touch(false);
+            }
             Some(0)
         } else {
             None
@@ -725,6 +828,7 @@ fn seek_to(secs: f64) {
         match s.interim.take() {
             Some(id) => {
                 s.handover = None;
+        s.switch_at = None;
                 s.start_at = Some(secs);
                 s.want = Some(id);
                 s.status = tr("Загрузка трека…", "Loading track…").into();
@@ -844,8 +948,14 @@ fn run_action(action: &str) {
     refresh_ui();
 }
 
-fn track_ids(rows: &[Row]) -> Vec<String> {
-    rows.iter().filter_map(|r| if let Row::Track(t) = r { Some(t.id.clone()) } else { None }).collect()
+/// Какие треки страницы отмечены «Нравится» (на странице понравившегося — все).
+fn liked_ids(rows: &[Row], all: bool) -> Vec<String> {
+    rows.iter()
+        .filter_map(|r| match r {
+            Row::Track(t) if all || t.liked => Some(t.id.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Загрузить страницу в фоне. `root` — заменить содержимое вкладки, иначе открыть «вглубь».
@@ -872,10 +982,8 @@ fn open_page(tab: usize, id: String, title: String, root: bool) {
             if s.nav_gen == generation {
                 match loaded {
                     Some((mut rows, token)) if !rows.is_empty() => {
-                        if liked_page {
-                            let ids = track_ids(&rows);
-                            s.liked.extend(ids);
-                        }
+                        let ids = liked_ids(&rows, liked_page);
+                        s.liked.extend(ids);
                         let offline_page = id.strip_prefix("@offline:");
                         let collection = api::is_collection(&id) || offline_page.is_some();
                         if !root {
@@ -906,9 +1014,26 @@ fn open_page(tab: usize, id: String, title: String, root: bool) {
             }
             {
                 let mut s = st();
-                if liked_page {
-                    let ids = track_ids(&rows);
-                    s.liked.extend(ids);
+                let ids = liked_ids(&rows, liked_page);
+                s.liked.extend(ids);
+                if s.queue_page == Some(page_id) {
+                    let s = &mut *s;
+                    for t in rows.iter().filter_map(|r| if let Row::Track(t) = r { Some(t) } else { None }) {
+                        if s.queue.iter().any(|q| q.id == t.id) {
+                            continue;
+                        }
+                        if let Some(original) = &mut s.unshuffled {
+                            original.push(t.clone());
+                        }
+                        if s.shuffle {
+                            // Новые треки вмешиваются в ещё не сыгранную часть очереди.
+                            let from = (s.pos + 1).min(s.queue.len());
+                            let at = from + rnd(s.queue.len() - from + 1);
+                            s.queue.insert(at, t.clone());
+                        } else {
+                            s.queue.push(t.clone());
+                        }
+                    }
                 }
                 let Some(page) = s.stacks[tab].iter_mut().find(|p| p.id == page_id) else { return };
                 page.rows.extend(rows);
@@ -948,6 +1073,13 @@ fn select_tab(tab: usize) {
 
 fn tint(button: Id, on: bool) {
     let color = if on { msg![Id; cls(c"NSColor"), c"controlAccentColor"] } else { null_mut() };
+    msg![(); button, c"setContentTintColor:", color => Id];
+}
+
+/// Сердечко: красное и закрашенное, когда трек нравится.
+fn show_like(button: Id, liked: bool) {
+    msg![(); button, c"setImage:", symbol(if liked { "heart.fill" } else { "heart" }) => Id];
+    let color = if liked { msg![Id; cls(c"NSColor"), c"systemRedColor"] } else { null_mut() };
     msg![(); button, c"setContentTintColor:", color => Id];
 }
 
@@ -1024,6 +1156,23 @@ fn refresh_ui() {
         set_text(u.np_next, &upcoming.map_or(String::new(), |n| format!("{}: {n}", tr("Далее", "Up next"))));
         msg![(); u.np_save, c"setImage:", symbol(if saved { "checkmark.circle.fill" } else { "arrow.down.circle" }) => Id];
         tint(u.np_save, saved);
+        let lyrics = LYRICS_OPEN.load(Relaxed);
+        msg![(); u.np_lyrics, c"setHidden:", !lyrics => bool];
+        msg![(); u.np_cover, c"setHidden:", lyrics => bool];
+        tint(u.np_lyrics_btn, lyrics);
+        if lyrics {
+            if let Some(t) = &track {
+                load_lyrics(&t.id);
+            }
+            let (text, ver) = {
+                let s = st();
+                (s.lyrics.clone(), s.lyrics_ver)
+            };
+            if SHOWN_LYRICS.swap(ver, Relaxed) != ver {
+                msg![(); u.np_text, c"setString:", ns(&text) => Id];
+                msg![(); u.np_text, c"scrollToBeginningOfDocument:", null_mut() => Id];
+            }
+        }
     }
     match &track {
         Some(t) => {
@@ -1040,8 +1189,8 @@ fn refresh_ui() {
     }
     set_text(u.status, &status);
     msg![(); u.play_btn, c"setImage:", symbol(if playing { "pause.fill" } else { "play.fill" }) => Id];
-    msg![(); u.like_btn, c"setImage:", symbol(if liked { "heart.fill" } else { "heart" }) => Id];
-    tint(u.like_btn, liked);
+    show_like(u.like_btn, liked);
+    show_like(u.np_like, liked);
     tint(u.shuffle_btn, shuffle);
     msg![(); u.repeat_btn, c"setImage:", symbol(if repeat == 2 { "repeat.1" } else { "repeat" }) => Id];
     tint(u.repeat_btn, repeat != 0);
@@ -1149,6 +1298,45 @@ extern "C" fn on_tab(_: Id, _: Sel, sender: Id) {
         show_now_playing(false);
     }
     select_tab(msg![isize; sender, c"selectedSegment"] as usize);
+}
+
+/// Загрузить текст песни, если он ещё не загружен для этого трека.
+fn load_lyrics(id: &str) {
+    {
+        let mut s = st();
+        if s.lyrics_id == id {
+            return;
+        }
+        s.lyrics_id = id.to_string();
+        s.lyrics = tr("Загрузка текста…", "Loading lyrics…").into();
+        s.lyrics_ver += 1;
+    }
+    let id = id.to_string();
+    std::thread::spawn(move || {
+        let text = api::lyrics(&id);
+        if debug() {
+            eprintln!("lyrics: {:?} chars", text.as_ref().map(|t| t.chars().count()));
+        }
+        {
+            let mut s = st();
+            if s.lyrics_id != id {
+                return;
+            }
+            s.lyrics = text.unwrap_or_else(|| tr("Для этого трека текста нет", "No lyrics for this track").into());
+            s.lyrics_ver += 1;
+        }
+        poke();
+    });
+}
+
+extern "C" fn on_lyrics(_: Id, _: Sel, _: Id) {
+    LYRICS_OPEN.store(!LYRICS_OPEN.load(Relaxed), Relaxed);
+    if !NP_OPEN.load(Relaxed) {
+        LYRICS_OPEN.store(true, Relaxed);
+        show_now_playing(true);
+        return;
+    }
+    refresh_ui();
 }
 
 extern "C" fn on_back(_: Id, _: Sel, _: Id) {
@@ -1344,6 +1532,25 @@ extern "C" fn on_repeat(_: Id, _: Sel, _: Id) {
     refresh_ui();
 }
 
+/// Переключить качество звука: 128 кбит/с ↔ 48 кбит/с. Действует со следующего трека.
+extern "C" fn on_quality(_: Id, _: Sel, _: Id) {
+    let low = !api::LOW_QUALITY.load(Relaxed);
+    api::LOW_QUALITY.store(low, Relaxed);
+    save_pref("lowq", low as u8 as f64);
+    {
+        let mut s = st();
+        // Уже скачанное во временную папку было в прежнем качестве.
+        s.files.clear();
+        s.status = if low {
+            tr("Качество: экономное, 48 кбит/с — со следующего трека", "Quality: data saver, 48 kbps — from the next track").into()
+        } else {
+            tr("Качество: обычное, 128 кбит/с — со следующего трека", "Quality: normal, 128 kbps — from the next track").into()
+        };
+    }
+    api::clear_cache();
+    refresh_ui();
+}
+
 /// Переключить язык интерфейса (применяется при следующем запуске).
 extern "C" fn on_language(_: Id, _: Sel, _: Id) {
     let defaults = msg![Id; cls(c"NSUserDefaults"), c"standardUserDefaults"];
@@ -1421,6 +1628,7 @@ extern "C" fn on_tick(_: Id, _: Sel, _: Id) {
                 // Быстрая ссылка не сработала — молча ждём полный поток.
                 (Some(interim), _) => {
                     s.handover = None;
+        s.switch_at = None;
                     if s.file(&interim).is_some() || s.resolving.contains(&interim) {
                         s.start_at = Some(cur);
                         s.want = Some(interim);
@@ -1604,6 +1812,8 @@ fn main() {
     add(c"onRepeat:", on_repeat as *const c_void, v);
     add(c"onEqToggle:", on_eq_toggle as *const c_void, v);
     add(c"onLanguage:", on_language as *const c_void, v);
+    add(c"onQuality:", on_quality as *const c_void, v);
+    add(c"onLyrics:", on_lyrics as *const c_void, v);
     add(c"onEq:", on_eq as *const c_void, v);
     add(c"onEqPreset:", on_eq_preset as *const c_void, v);
     add(c"onPlayPause:", on_play_pause as *const c_void, v);
@@ -1631,6 +1841,7 @@ fn main() {
     submenu(menu, APP, &[
         (tr("Войти в аккаунт…", "Sign in…"), c"onLogin:", ""),
         (tr("Выйти из аккаунта", "Sign out"), c"onLogout:", ""),
+        (tr("Качество звука: 128 ↔ 48 кбит/с", "Audio quality: 128 ↔ 48 kbps"), c"onQuality:", ""),
         (tr("Switch to English", "Переключить на русский"), c"onLanguage:", ""),
         (tr("Скрыть", "Hide"), c"hide:", "h"),
         (tr("Завершить", "Quit"), c"terminate:", "q"),
@@ -1652,6 +1863,7 @@ fn main() {
         (tr("Нравится", "Like"), c"onLike:", "l"),
         (tr("Страница трека", "Now playing"), c"onNowPlaying:", "i"),
         (tr("Скачать трек для офлайна", "Download track for offline"), c"onSaveCurrent:", "d"),
+        (tr("Текст песни", "Lyrics"), c"onLyrics:", "t"),
         (tr("Скачать плейлист для офлайна", "Download playlist for offline"), c"onSavePage:", "D"),
         (tr("Назад", "Back"), c"onBack:", "["),
         (tr("Поиск", "Search"), c"onFocusSearch:", "f"),
@@ -1776,8 +1988,22 @@ fn main() {
         msg![(); b, c"setBordered:", false => bool];
         place(np, b, Rect { x: w / 2.0 + dx, y: text_top - 94.0, w: 36.0, h: 30.0 }, centered)
     };
-    let np_save = np_button("arrow.down.circle", c"onSaveCurrent:", -40.0);
-    np_button("heart", c"onLike:", 4.0);
+    let np_save = np_button("arrow.down.circle", c"onSaveCurrent:", -62.0);
+    let np_like = np_button("heart", c"onLike:", -18.0);
+    let np_lyrics_btn = np_button("quote.bubble", c"onLyrics:", 26.0);
+    // Текст песни показывается на месте обложки.
+    let np_lyrics = msg![Id; cls(c"NSTextView"), c"scrollableTextView"];
+    place(np, np_lyrics, Rect { x: 40.0, y: text_top, w: w - 80.0, h: art + 8.0 }, 2 | 8);
+    msg![(); np_lyrics, c"setDrawsBackground:", false => bool];
+    msg![(); np_lyrics, c"setBorderType:", 0 => usize];
+    msg![(); np_lyrics, c"setAutohidesScrollers:", true => bool];
+    msg![(); np_lyrics, c"setHidden:", true => bool];
+    let np_text = msg![Id; np_lyrics, c"documentView"];
+    msg![(); np_text, c"setDrawsBackground:", false => bool];
+    msg![(); np_text, c"setEditable:", false => bool];
+    msg![(); np_text, c"setFont:", msg![Id; cls(c"NSFont"), c"systemFontOfSize:", 15.0 => f64] => Id];
+    msg![(); np_text, c"setTextColor:", msg![Id; cls(c"NSColor"), c"labelColor"] => Id];
+    msg![(); np_text, c"setAlignment:", ALIGN_CENTER => usize];
 
     // Верхняя панель (под прозрачным заголовком окна): вкладки, «назад», поиск.
     let (_, top) = glass_panel(root, Rect { x: 8.0, y: h - 108.0, w: pw, h: 76.0 }, 2 | 8, 18.0);
@@ -1886,7 +2112,10 @@ fn main() {
     let players = [msg![Id; cls(c"AVPlayer"), c"new"], msg![Id; cls(c"AVPlayer"), c"new"]];
     for p in players {
         msg![(); p, c"setVolume:", volume as f32 => f32];
+        // Файлы локальные, ждать буферизации незачем; заодно это условие запуска по системным часам.
+        msg![(); p, c"setAutomaticallyWaitsToMinimizeStalling:", false => bool];
     }
+    api::LOW_QUALITY.store(load_pref("lowq", 0.0) > 0.5, Relaxed);
     {
         let mut s = st();
         s.volume = volume;
@@ -1900,7 +2129,7 @@ fn main() {
     let _ = UI.set(Ui {
         window, search, back, tabs, table, art_column, title, artist, status, t_cur, t_dur, seek,
         play_btn, like_btn, shuffle_btn, repeat_btn, eq_btn, eq_panel, eq_sliders, cover, scroll,
-        np, np_cover, np_title, np_artist, np_next, np_save, players, delegate, para,
+        np, np_cover, np_title, np_artist, np_next, np_save, np_like, np_lyrics, np_text, np_lyrics_btn, players, delegate, para,
     });
     for _ in 0..4 {
         std::thread::spawn(image_worker);
@@ -1930,6 +2159,9 @@ fn main() {
     // YTM_TAB=2 — открыть при запуске указанную вкладку; YTM_OPEN=<id> — открыть страницу;
     // YTM_LOGIN=1 — сразу показать окно входа; YTM_EQ=1 — показать панель эквалайзера;
     // YTM_NP=1 — открыть страницу трека, как только он заиграет.
+    if std::env::var_os("YTM_LYRICS").is_some() {
+        LYRICS_OPEN.store(true, Relaxed);
+    }
     if let Ok(query) = std::env::var("YTM_TEST") {
         let mut s = st();
         s.autoplay = true;
@@ -1947,4 +2179,36 @@ fn main() {
         login::start(delegate);
     }
     msg![(); app, c"run"];
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn track(i: usize, artist: &str) -> Track {
+        Track { id: format!("t{i}"), title: String::new(), artist: artist.into(), dur: 0, thumb: String::new(), liked: false }
+    }
+
+    #[test]
+    fn shuffle_keeps_all_spreads_artists_and_delays_heard() {
+        // 40 треков одного исполнителя и 60 разных: подряд один исполнитель почти не идёт.
+        let original: Vec<Track> =
+            (0..100).map(|i| if i < 40 { track(i, "Same") } else { track(i, &format!("a{i}")) }).collect();
+        let heard: VecDeque<String> = (40..60).map(|i| format!("t{i}")).collect();
+        let mut first = HashSet::new();
+        for _ in 0..200 {
+            let mut t = original.clone();
+            shuffle_tracks(&mut t, &heard);
+            let mut ids: Vec<&str> = t.iter().map(|x| x.id.as_str()).collect();
+            first.insert(ids[0].to_string());
+            let pairs = t[..80].windows(2).filter(|w| w[0].artist == w[1].artist).count();
+            assert!(pairs <= 6, "одинаковых соседей: {pairs}");
+            // Недавно игравшие — только в хвосте.
+            assert!(t[..80].iter().all(|x| !heard.contains(&x.id)));
+            ids.sort();
+            ids.dedup();
+            assert_eq!(ids.len(), 100);
+        }
+        assert!(first.len() > 30, "первый трек слишком предсказуем: {}", first.len());
+    }
 }

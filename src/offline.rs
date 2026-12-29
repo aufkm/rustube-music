@@ -62,6 +62,7 @@ fn read() -> Vec<Saved> {
                                     artist: text(&t["artist"]),
                                     dur: t["dur"].as_u64().unwrap_or(0) as u32,
                                     thumb: text(&t["thumb"]),
+                                    liked: false,
                                 })
                                 .collect()
                         })
