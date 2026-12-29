@@ -1,6 +1,6 @@
 [package]
 name = "rustube-music"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 description = "Lightweight native YouTube Music player for macOS"
 license = "MIT"
