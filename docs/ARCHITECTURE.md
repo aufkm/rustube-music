@@ -100,6 +100,15 @@ The first megabyte plays on one `AVPlayer` while the full file downloads. The se
 started with `setRate:time:atHostTime:` so that it is at the same position at the same host-clock
 instant, and the first one is dropped at that instant — no gap and no repeated fragment.
 
+## Audio quality
+
+128 kbps (itag 140) is the default and needs no account. 48 kbps (itag 139) saves data.
+256 kbps (itag 141) is served only to signed-in Premium subscribers, so in this mode — and only in
+this mode — the session is handed to `yt-dlp`: as a cookie file with mode 0600 inside the app's
+0700 support directory, created per download and removed right after it. Only the file path is on
+the command line. If that download fails, the track is fetched at 128 kbps without the session.
+The mode is opt-in (Playback menu); be aware that Google may limit accounts that download heavily.
+
 ## Lyrics
 
 `next` returns a lyrics tab id (`MPLY…`); `browse` on it returns the text. Loaded on demand, once

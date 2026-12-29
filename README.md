@@ -26,7 +26,8 @@ Measured on the author's Mac (Apple Silicon, macOS 26). Your numbers will differ
 - **Offline** — save a playlist, an album or a single track to disk and play it with no network
 - **Now Playing page** — big cover, title and what's up next
 - **Lyrics** — shown in place of the cover on the Now Playing page
-- **Audio quality switch** — 128 kbps AAC, or 48 kbps to save data
+- **Audio quality switch** — 128 kbps AAC, 256 kbps AAC (YouTube Music Premium, signed in),
+  or 48 kbps to save data
 - **10-band equalizer** with presets, applied to the actual audio
 - **Its own shuffle** — a fair random order over the *whole* playlist that spreads each artist evenly
   and pushes what you heard recently to the back

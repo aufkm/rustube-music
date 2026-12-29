@@ -1532,20 +1532,29 @@ extern "C" fn on_repeat(_: Id, _: Sel, _: Id) {
     refresh_ui();
 }
 
-/// Переключить качество звука: 128 кбит/с ↔ 48 кбит/с. Действует со следующего трека.
+/// Переключить качество звука по кругу: 128 → 256 (Premium, после входа) → 48 кбит/с.
+/// Действует со следующего трека.
 extern "C" fn on_quality(_: Id, _: Sel, _: Id) {
-    let low = !api::LOW_QUALITY.load(Relaxed);
-    api::LOW_QUALITY.store(low, Relaxed);
-    save_pref("lowq", low as u8 as f64);
+    let quality = match api::QUALITY.load(Relaxed) {
+        0 if api::logged_in() => api::QUALITY_HIGH,
+        0 | api::QUALITY_HIGH => api::QUALITY_LOW,
+        _ => 0,
+    };
+    api::QUALITY.store(quality, Relaxed);
+    save_pref("quality", quality as f64);
     {
         let mut s = st();
         // Уже скачанное во временную папку было в прежнем качестве.
         s.files.clear();
-        s.status = if low {
-            tr("Качество: экономное, 48 кбит/с — со следующего трека", "Quality: data saver, 48 kbps — from the next track").into()
-        } else {
-            tr("Качество: обычное, 128 кбит/с — со следующего трека", "Quality: normal, 128 kbps — from the next track").into()
-        };
+        s.status = match quality {
+            api::QUALITY_HIGH => tr(
+                "Качество: высокое, 256 кбит/с (нужен Premium) — со следующего трека",
+                "Quality: high, 256 kbps (needs Premium) — from the next track",
+            ),
+            api::QUALITY_LOW => tr("Качество: экономное, 48 кбит/с — со следующего трека", "Quality: data saver, 48 kbps — from the next track"),
+            _ => tr("Качество: обычное, 128 кбит/с — со следующего трека", "Quality: normal, 128 kbps — from the next track"),
+        }
+        .into();
     }
     api::clear_cache();
     refresh_ui();
@@ -1841,7 +1850,7 @@ fn main() {
     submenu(menu, APP, &[
         (tr("Войти в аккаунт…", "Sign in…"), c"onLogin:", ""),
         (tr("Выйти из аккаунта", "Sign out"), c"onLogout:", ""),
-        (tr("Качество звука: 128 ↔ 48 кбит/с", "Audio quality: 128 ↔ 48 kbps"), c"onQuality:", ""),
+        (tr("Качество звука: 128 → 256 → 48 кбит/с", "Audio quality: 128 → 256 → 48 kbps"), c"onQuality:", ""),
         (tr("Switch to English", "Переключить на русский"), c"onLanguage:", ""),
         (tr("Скрыть", "Hide"), c"hide:", "h"),
         (tr("Завершить", "Quit"), c"terminate:", "q"),
@@ -2115,7 +2124,23 @@ fn main() {
         // Файлы локальные, ждать буферизации незачем; заодно это условие запуска по системным часам.
         msg![(); p, c"setAutomaticallyWaitsToMinimizeStalling:", false => bool];
     }
-    api::LOW_QUALITY.store(load_pref("lowq", 0.0) > 0.5, Relaxed);
+    // YTM_QUALITY — для самопроверки; YTM_SAVE=<id плейлиста> — сохранить его для офлайна.
+    let quality = std::env::var("YTM_QUALITY").ok().and_then(|q| q.parse().ok()).unwrap_or(load_pref("quality", 0.0));
+    api::QUALITY.store((quality as u8).min(2), Relaxed);
+    if let Ok(id) = std::env::var("YTM_SAVE") {
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(1)); // дождаться окна
+            let title = if id == "VLLM" { tr("Понравившаяся музыка", "Liked Music").to_string() } else { id.clone() };
+            offline::save(id, title, |message| {
+                if debug() {
+                    eprintln!("{message}");
+                }
+                st().status = message;
+                poke();
+            });
+            st().library_stale = true;
+        });
+    }
     {
         let mut s = st();
         s.volume = volume;

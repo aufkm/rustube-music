@@ -74,6 +74,7 @@ pub fn set_session(cookie: String, sapisid: String) {
 
 pub fn load_session() {
     use std::os::unix::fs::PermissionsExt;
+    sweep_cookie_files();
     if let Some(dir) = session_file().parent() {
         let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
     }
@@ -238,11 +239,58 @@ fn is_liked(item: &Value) -> bool {
     found.iter().any(|s| s.as_str() == Some("LIKE"))
 }
 
-/// Экономное качество: 48 кбит/с (HE-AAC) вместо 128 кбит/с (AAC).
-pub static LOW_QUALITY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Качество звука: 0 — обычное (AAC 128 кбит/с), 1 — экономное (HE-AAC 48 кбит/с),
+/// 2 — высокое (AAC 256 кбит/с; только с подпиской Premium и после входа).
+pub static QUALITY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+pub const QUALITY_LOW: u8 = 1;
+pub const QUALITY_HIGH: u8 = 2;
+
+fn quality() -> u8 {
+    QUALITY.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 fn low_quality() -> bool {
-    LOW_QUALITY.load(std::sync::atomic::Ordering::Relaxed)
+    quality() == QUALITY_LOW
+}
+
+/// Высокое качество YouTube отдаёт только вошедшему подписчику, поэтому для него (и только
+/// для него) сессия передаётся в yt-dlp: файлом с правами 0600 в закрытой папке приложения,
+/// который удаляется сразу после скачивания. В командную строку попадает лишь путь к файлу.
+fn cookie_file() -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::OpenOptionsExt;
+    static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let guard = AUTH.read().unwrap();
+    let auth = guard.as_ref()?;
+    let expires = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() + 365 * 86400;
+    let mut text = String::from("# Netscape HTTP Cookie File\n");
+    for pair in auth.cookie.split(';') {
+        if let Some((name, value)) = pair.trim().split_once('=') {
+            text.push_str(&format!(".youtube.com\tTRUE\t/\tTRUE\t{expires}\t{name}\t{value}\n"));
+        }
+    }
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = support_dir("RusTube Music").join(format!("ytdlp-{}-{n}.txt", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).ok()?;
+    f.write_all(text.as_bytes()).ok()?;
+    Some(path)
+}
+
+/// Убрать файлы для yt-dlp, оставшиеся от аварийно завершившихся запусков.
+fn sweep_cookie_files() {
+    unsafe extern "C" {
+        fn kill(pid: i32, signal: i32) -> i32;
+    }
+    let Ok(entries) = std::fs::read_dir(support_dir("RusTube Music")) else { return };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let pid = name.strip_prefix("ytdlp-").and_then(|r| r.split('-').next()).and_then(|p| p.parse::<i32>().ok());
+        if let Some(pid) = pid {
+            if pid == std::process::id() as i32 || unsafe { kill(pid, 0) } != 0 {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
 }
 
 /// Строка-список: трек либо ссылка (например, исполнитель в медиатеке).
@@ -405,17 +453,41 @@ pub fn download_to(id: &str, dest: &std::path::Path) -> Result<u32, String> {
         .find(|p| std::path::Path::new(p).exists())
         .ok_or(crate::objc::tr("Не найден yt-dlp: brew install yt-dlp", "yt-dlp not found: brew install yt-dlp"))?;
     let partial = dest.with_extension("download");
-    let out = Command::new(ytdlp)
-        .env("PATH", TOOLS_PATH)
-        .args(["-f", if low_quality() { "139/140/bestaudio[ext=m4a]/18" } else { "140/bestaudio[ext=m4a]/18" }])
-        .args(["--fixup", "never", "--no-part", "--no-playlist"])
-        .args(["--no-warnings", "-q", "--no-progress", "--no-simulate", "--print", "%(duration)s", "-o"])
-        .arg(&partial)
-        .arg(format!("https://music.youtube.com/watch?v={id}"))
-        .output()
-        .map_err(|e| e.to_string())?;
+    let run = |format: &str, cookies: Option<&std::path::Path>| {
+        let mut cmd = Command::new(ytdlp);
+        cmd.env("PATH", TOOLS_PATH)
+            .args(["-f", format, "--fixup", "never", "--no-part", "--no-playlist"])
+            .args(["--no-warnings", "-q", "--no-progress", "--no-simulate"])
+            .args(["--print", "%(duration)s %(format_id)s", "-o"])
+            .arg(&partial);
+        if let Some(cookies) = cookies {
+            cmd.arg("--cookies").arg(cookies);
+        }
+        cmd.arg(format!("https://music.youtube.com/watch?v={id}")).output()
+    };
+    let cookies = if quality() == QUALITY_HIGH { cookie_file() } else { None };
+    let mut out = match &cookies {
+        Some(file) => {
+            let out = run("141/140/bestaudio[ext=m4a]/18", Some(file));
+            let _ = std::fs::remove_file(file);
+            out
+        }
+        None if low_quality() => run("139/140/bestaudio[ext=m4a]/18", None),
+        None => run("140/bestaudio[ext=m4a]/18", None),
+    }
+    .map_err(|e| e.to_string())?;
+    if cookies.is_some() && !out.status.success() {
+        // С сессией не вышло — берём обычное качество без неё.
+        let _ = std::fs::remove_file(&partial);
+        out = run("140/bestaudio[ext=m4a]/18", None).map_err(|e| e.to_string())?;
+    }
     if out.status.success() && std::fs::rename(&partial, dest).is_ok() {
-        let duration = String::from_utf8_lossy(&out.stdout).lines().find_map(|l| l.trim().parse::<f64>().ok());
+        let printed = String::from_utf8_lossy(&out.stdout);
+        let mut fields = printed.lines().next().unwrap_or("").split_whitespace();
+        let duration = fields.next().and_then(|d| d.parse::<f64>().ok());
+        if std::env::var_os("YTM_DEBUG").is_some() {
+            eprintln!("downloaded {id}: format {}", fields.next().unwrap_or("?"));
+        }
         return Ok(duration.map_or(0, |d| d.round() as u32));
     }
     let _ = std::fs::remove_file(&partial);
