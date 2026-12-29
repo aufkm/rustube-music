@@ -1,0 +1,1625 @@
+//! RusTube Music — нативный плеер YouTube Music: AppKit-окно, системный AVPlayer,
+//! никакого браузерного движка.
+mod api;
+mod eq;
+mod login;
+mod objc;
+
+use api::{Row, Track};
+use objc::*;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{CStr, c_void};
+use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, OnceLock};
+
+const APP: &str = "RusTube Music";
+const HOME: usize = 0;
+const SEARCH: usize = 1;
+const LIBRARY: usize = 2;
+const QUEUE: usize = 3;
+const IMAGE_CACHE_LIMIT: usize = 500;
+
+/// Указатели на элементы интерфейса. Трогаем только из главного потока.
+struct Ui {
+    window: Id,
+    search: Id,
+    back: Id,
+    tabs: Id,
+    table: Id,
+    art_column: Id,
+    title: Id,
+    artist: Id,
+    status: Id,
+    t_cur: Id,
+    t_dur: Id,
+    seek: Id,
+    play_btn: Id,
+    like_btn: Id,
+    shuffle_btn: Id,
+    repeat_btn: Id,
+    eq_btn: Id,
+    eq_panel: Id,
+    eq_sliders: [Id; 10],
+    cover: Id,
+    /// Два плеера: активный играет, запасной готовит полный поток для бесшовной подмены.
+    players: [Id; 2],
+    delegate: Id,
+    para: Id,
+}
+unsafe impl Send for Ui {}
+unsafe impl Sync for Ui {}
+static UI: OnceLock<Ui> = OnceLock::new();
+static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+static HANDOVER_TIMER: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static SHOWN_ROWS: AtomicU64 = AtomicU64::new(u64::MAX);
+static SHOWN_COVER: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static REDRAW_PENDING: AtomicBool = AtomicBool::new(false);
+
+fn ui() -> &'static Ui {
+    UI.get().expect("UI not ready")
+}
+fn player() -> Id {
+    ui().players[ACTIVE.load(Relaxed)]
+}
+fn standby() -> Id {
+    ui().players[1 - ACTIVE.load(Relaxed)]
+}
+
+struct Page {
+    id: u64,
+    rows: Vec<Row>,
+    collection: bool, // плейлист/альбом: играем целиком, а не «радио»
+}
+
+#[derive(Default)]
+struct State {
+    tab: usize,
+    stacks: [Vec<Page>; 3], // история переходов для вкладок «Главная», «Поиск», «Медиатека»
+    page_seq: u64,
+    rows_ver: u64, // растёт при любом изменении видимого списка
+    scroll_top: bool,
+    queue: Vec<Track>,
+    unshuffled: Option<Vec<Track>>, // исходный порядок, пока включено перемешивание
+    pos: usize,
+    started: bool, // queue[pos] выбран для воспроизведения
+    playing: bool,
+    shuffle: bool,
+    repeat: u8, // 0 — нет, 1 — вся очередь, 2 — один трек
+    volume: f64,
+    want: Option<String>,    // id трека, который ждёт скачивания
+    interim: Option<String>, // id трека, который пока играет со своего начала (быстрый старт)
+    handover: Option<f64>,   // позиция, на которой запасной плеер подменит активный
+    start_at: Option<f64>,   // с какой секунды начать, когда поток будет готов
+    files: HashMap<String, String>, // id -> скачанный файл трека
+    quick: HashMap<String, String>, // id -> файл с началом трека
+    resolving: HashSet<String>,
+    failed: HashSet<String>,
+    liked: HashSet<String>,
+    images: HashMap<String, usize>, // url -> NSImage (0 — не удалось загрузить)
+    images_pending: HashSet<String>,
+    status: String,
+    nav_gen: u64,
+    radio_gen: u64,
+    autoplay: bool,
+}
+static STATE: LazyLock<Mutex<State>> = LazyLock::new(Default::default);
+/// Блокировку держим коротко и никогда — во время вызовов AppKit (они могут вернуться в наши колбэки).
+fn st() -> MutexGuard<'static, State> {
+    STATE.lock().unwrap()
+}
+
+impl State {
+    fn rows(&self) -> &[Row] {
+        self.stacks.get(self.tab).and_then(|s| s.last()).map_or(&[], |p| &p.rows)
+    }
+    fn row_count(&self) -> usize {
+        if self.tab == QUEUE { self.queue.len() } else { self.rows().len() }
+    }
+    fn row(&self, i: usize) -> Option<Row> {
+        if self.tab == QUEUE { self.queue.get(i).cloned().map(Row::Track) } else { self.rows().get(i).cloned() }
+    }
+    fn is_header(&self, i: usize) -> bool {
+        self.tab != QUEUE && matches!(self.rows().get(i), Some(Row::Header(_)))
+    }
+    /// Путь к скачанному треку, если файл ещё на месте.
+    fn file(&self, id: &str) -> Option<String> {
+        self.files.get(id).filter(|path| std::path::Path::new(path).exists()).cloned()
+    }
+    fn current(&self) -> Option<&Track> {
+        if self.started { self.queue.get(self.pos) } else { None }
+    }
+    /// Список изменился: перечитать таблицу (и, если это новая страница, прокрутить в начало).
+    fn touch(&mut self, scroll_top: bool) {
+        self.rows_ver += 1;
+        self.scroll_top |= scroll_top;
+    }
+}
+
+fn debug() -> bool {
+    static D: OnceLock<bool> = OnceLock::new();
+    *D.get_or_init(|| std::env::var_os("YTM_DEBUG").is_some())
+}
+
+fn fmt_time(secs: f64) -> String {
+    let s = secs.max(0.0) as u64;
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+fn set_text(view: Id, s: &str) {
+    msg![(); view, c"setStringValue:", ns(s) => Id];
+}
+
+fn symbol(name: &str) -> Id {
+    msg![Id; cls(c"NSImage"), c"imageWithSystemSymbolName:accessibilityDescription:", ns(name) => Id, null_mut() => Id]
+}
+
+fn on_main(selector: &CStr) {
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        msg![(); ui().delegate, c"performSelectorOnMainThread:withObject:waitUntilDone:",
+            sel(selector) => Sel, null_mut() => Id, false => bool];
+        objc_autoreleasePoolPop(pool);
+    }
+}
+
+/// Из фонового потока: попросить главный поток обновить интерфейс.
+fn poke() {
+    on_main(c"refresh:");
+}
+
+fn save_pref(key: &str, value: f64) {
+    let defaults = msg![Id; cls(c"NSUserDefaults"), c"standardUserDefaults"];
+    msg![(); defaults, c"setDouble:forKey:", value => f64, ns(key) => Id];
+}
+
+fn load_pref(key: &str, default: f64) -> f64 {
+    let defaults = msg![Id; cls(c"NSUserDefaults"), c"standardUserDefaults"];
+    if msg![Id; defaults, c"objectForKey:", ns(key) => Id].is_null() {
+        default
+    } else {
+        msg![f64; defaults, c"doubleForKey:", ns(key) => Id]
+    }
+}
+
+// ---------- обложки ----------
+
+static IMAGE_JOBS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static IMAGE_SIGNAL: Condvar = Condvar::new();
+
+/// Картинка из кеша либо null — тогда она ставится в очередь загрузки, а список перерисуется позже.
+fn image_for(url: &str) -> Id {
+    if url.is_empty() {
+        return null_mut();
+    }
+    {
+        let mut s = st();
+        if let Some(ptr) = s.images.get(url) {
+            return *ptr as Id;
+        }
+        if !s.images_pending.insert(url.to_string()) {
+            return null_mut();
+        }
+    }
+    IMAGE_JOBS.lock().unwrap().push(url.to_string());
+    IMAGE_SIGNAL.notify_one();
+    null_mut()
+}
+
+fn image_worker() {
+    loop {
+        let url = {
+            let mut jobs = IMAGE_JOBS.lock().unwrap();
+            loop {
+                // Берём последнюю заявку: она от строк, которые видны прямо сейчас.
+                match jobs.pop() {
+                    Some(url) => break url,
+                    None => jobs = IMAGE_SIGNAL.wait(jobs).unwrap(),
+                }
+            }
+        };
+        let image = api::fetch(&url).map_or(null_mut(), |bytes| unsafe {
+            let pool = objc_autoreleasePoolPush();
+            let data = msg![Id; cls(c"NSData"), c"dataWithBytes:length:", bytes.as_ptr() => *const u8, bytes.len() => usize];
+            let image = msg![Id; msg![Id; cls(c"NSImage"), c"alloc"], c"initWithData:", data => Id];
+            objc_autoreleasePoolPop(pool);
+            image
+        });
+        {
+            let mut s = st();
+            s.images_pending.remove(&url);
+            if s.images.len() >= IMAGE_CACHE_LIMIT {
+                for (_, ptr) in s.images.drain() {
+                    if ptr != 0 {
+                        msg![(); ptr as Id, c"release"];
+                    }
+                }
+            }
+            s.images.insert(url, image as usize);
+        }
+        if !REDRAW_PENDING.swap(true, Relaxed) {
+            on_main(c"redraw:");
+        }
+    }
+}
+
+fn update_cover() {
+    let thumb = st().current().map(|t| t.thumb.clone());
+    let Some(thumb) = thumb else { return };
+    let image = image_for(&thumb);
+    if !image.is_null() && SHOWN_COVER.swap(image, Relaxed) != image {
+        msg![(); ui().cover, c"setImage:", image => Id];
+    }
+}
+
+extern "C" fn on_redraw(_: Id, _: Sel, _: Id) {
+    REDRAW_PENDING.store(false, Relaxed);
+    msg![(); ui().table, c"setNeedsDisplay:", true => bool];
+    update_cover();
+}
+
+// ---------- воспроизведение ----------
+
+fn update_now_playing() {
+    let (t, playing) = {
+        let s = st();
+        let Some(t) = s.current().cloned() else { return };
+        (t, s.playing)
+    };
+    let num = |v: f64| msg![Id; cls(c"NSNumber"), c"numberWithDouble:", v => f64];
+    let info = msg![Id; cls(c"NSMutableDictionary"), c"dictionary"];
+    let set = |val: Id, key: Id| msg![(); info, c"setObject:forKey:", val => Id, key => Id];
+    unsafe {
+        set(ns(&t.title), MPMediaItemPropertyTitle);
+        set(ns(&t.artist), MPMediaItemPropertyArtist);
+        if t.dur > 0 {
+            set(num(t.dur as f64), MPMediaItemPropertyPlaybackDuration);
+        }
+        set(num(msg![CMTime; player(), c"currentTime"].secs()), MPNowPlayingInfoPropertyElapsedPlaybackTime);
+        set(num(if playing { 1.0 } else { 0.0 }), MPNowPlayingInfoPropertyPlaybackRate);
+    }
+    let center = msg![Id; cls(c"MPNowPlayingInfoCenter"), c"defaultCenter"];
+    msg![(); center, c"setNowPlayingInfo:", info => Id];
+    msg![(); center, c"setPlaybackState:", if playing { 1 } else { 2 } => usize];
+}
+
+/// Элемент плеера из локального файла, с подключённым эквалайзером.
+fn make_item(path: &str) -> Id {
+    let url = msg![Id; cls(c"NSURL"), c"fileURLWithPath:", ns(path) => Id];
+    let asset = msg![Id; cls(c"AVURLAsset"), c"URLAssetWithURL:options:", url => Id, null_mut() => Id];
+    let item = msg![Id; cls(c"AVPlayerItem"), c"playerItemWithAsset:", asset => Id];
+    eq::attach(item, asset);
+    item
+}
+
+fn seek_exact(p: Id, secs: f64) {
+    let zero = CMTime::from_secs(0.0);
+    msg![(); p, c"seekToTime:toleranceBefore:toleranceAfter:",
+        CMTime::from_secs(secs) => CMTime, zero => CMTime, zero => CMTime];
+}
+
+fn clear_player(p: Id) {
+    msg![(); p, c"pause"];
+    msg![(); p, c"replaceCurrentItemWithPlayerItem:", null_mut() => Id];
+}
+
+fn stop_handover_timer() {
+    let timer = HANDOVER_TIMER.swap(null_mut(), Relaxed);
+    if !timer.is_null() {
+        msg![(); timer, c"invalidate"];
+    }
+}
+
+/// Скачать трек целиком (yt-dlp, несколько секунд) — в фоне.
+fn resolve_async(id: String) {
+    {
+        let mut s = st();
+        if s.file(&id).is_some() || s.resolving.contains(&id) || s.failed.contains(&id) {
+            return;
+        }
+        s.resolving.insert(id.clone());
+    }
+    std::thread::spawn(move || {
+        let result = api::download(&id);
+        {
+            let mut s = st();
+            s.resolving.remove(&id);
+            match result {
+                Ok(path) => {
+                    s.files.insert(id, path);
+                }
+                Err(e) => {
+                    if debug() {
+                        eprintln!("resolve {id}: {e}");
+                    }
+                    if s.want.as_deref() == Some(&id) {
+                        s.want = None;
+                        if s.interim.is_none() {
+                            s.playing = false;
+                        }
+                        s.status = e;
+                    }
+                    s.failed.insert(id);
+                }
+            }
+        }
+        poke();
+    });
+}
+
+/// Начало трека (доли секунды), чтобы он заиграл сразу.
+fn quick_async(id: String) {
+    std::thread::spawn(move || {
+        let Some(stream) = api::quick_stream(&id) else {
+            if debug() {
+                eprintln!("quick start unavailable for {id}");
+            }
+            return;
+        };
+        {
+            let mut s = st();
+            if s.want.as_deref() != Some(&id) || s.interim.is_some() {
+                return;
+            }
+            s.quick.insert(id, stream);
+        }
+        poke();
+    });
+}
+
+fn start(path: &str) {
+    if debug() {
+        eprintln!("start {}", if path.contains("/start-") { "quick (first minute)" } else { "full track" });
+    }
+    let p = player();
+    let at = st().start_at.take();
+    msg![(); p, c"replaceCurrentItemWithPlayerItem:", make_item(path) => Id];
+    if let Some(at) = at {
+        seek_exact(p, at);
+    }
+    msg![(); p, c"play"];
+    {
+        let mut s = st();
+        s.playing = true;
+        s.status.clear();
+    }
+    update_now_playing();
+}
+
+/// Трек скачан целиком, а его начало уже играет: запасной плеер встаёт на паузу чуть впереди
+/// текущей позиции и включается ровно в тот момент, когда активный до неё дойдёт.
+fn begin_handover(path: &str) {
+    let target = msg![CMTime; player(), c"currentTime"].secs() + 2.5;
+    let b = standby();
+    msg![(); b, c"replaceCurrentItemWithPlayerItem:", make_item(path) => Id];
+    msg![(); b, c"pause"];
+    seek_exact(b, target);
+    st().handover = Some(target);
+    stop_handover_timer();
+    let timer = msg![Id; cls(c"NSTimer"), c"scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:",
+        0.02 => f64, ui().delegate => Id, sel(c"onHandover:") => Sel, null_mut() => Id, true => bool];
+    HANDOVER_TIMER.store(timer, Relaxed);
+}
+
+extern "C" fn on_handover(_: Id, _: Sel, _: Id) {
+    let (target, playing) = {
+        let s = st();
+        match s.handover {
+            Some(target) => (target, s.playing),
+            None => {
+                drop(s);
+                stop_handover_timer();
+                return;
+            }
+        }
+    };
+    let (a, b) = (player(), standby());
+    let item = msg![Id; b, c"currentItem"];
+    let status = if item.is_null() { 2 } else { msg![isize; item, c"status"] };
+    if status == 2 {
+        // Полный поток не открылся: доигрываем, что есть.
+        st().handover = None;
+        stop_handover_timer();
+        clear_player(b);
+        return;
+    }
+    let ready = status == 1 && msg![bool; item, c"isPlaybackLikelyToKeepUp"];
+    let cur = msg![CMTime; a, c"currentTime"].secs();
+    if playing && cur < target - 0.02 {
+        return; // ещё не дошли до точки подмены
+    }
+    if !ready {
+        // Не успел подготовиться — переносим точку подмены дальше.
+        if playing {
+            seek_exact(b, cur + 1.5);
+            st().handover = Some(cur + 1.5);
+        }
+        return;
+    }
+    if playing {
+        msg![(); b, c"play"];
+    } else {
+        seek_exact(b, cur);
+    }
+    clear_player(a);
+    ACTIVE.store(1 - ACTIVE.load(Relaxed), Relaxed);
+    {
+        let mut s = st();
+        s.handover = None;
+        s.interim = None;
+    }
+    stop_handover_timer();
+    update_now_playing();
+    if debug() {
+        eprintln!("handover at {cur:.2} (target {target:.2})");
+    }
+}
+
+fn play_index(i: usize) {
+    let (id, need_quick) = {
+        let mut s = st();
+        if i >= s.queue.len() {
+            return;
+        }
+        let id = s.queue[i].id.clone();
+        s.pos = i;
+        s.started = true;
+        s.playing = true;
+        s.interim = None;
+        s.handover = None;
+        s.start_at = None;
+        s.quick.clear();
+        s.failed.remove(&id);
+        s.want = Some(id.clone());
+        s.status = tr("Загрузка трека…", "Loading track…").into();
+        let ready = s.file(&id).is_some();
+        (id, !ready)
+    };
+    stop_handover_timer();
+    clear_player(player());
+    clear_player(standby());
+    let u = ui();
+    msg![(); u.seek, c"setDoubleValue:", 0.0 => f64];
+    set_text(u.t_cur, "0:00");
+    if need_quick && std::env::var_os("YTM_NOQUICK").is_none() {
+        quick_async(id.clone());
+    }
+    resolve_async(id);
+    refresh_ui();
+}
+
+/// Один трек + автоочередь из похожей музыки.
+fn start_radio(t: Track) {
+    let (id, generation) = {
+        let mut s = st();
+        s.radio_gen += 1;
+        s.queue = vec![t.clone()];
+        s.unshuffled = None;
+        s.touch(false);
+        (t.id, s.radio_gen)
+    };
+    std::thread::spawn(move || {
+        let tracks = api::radio(&id);
+        {
+            let mut s = st();
+            if s.radio_gen == generation {
+                for t in tracks.unwrap_or_default() {
+                    if !s.queue.iter().any(|q| q.id == t.id) {
+                        s.queue.push(t);
+                    }
+                }
+                s.touch(false);
+            }
+        }
+        poke();
+    });
+    play_index(0);
+}
+
+/// Собственное перемешивание: честная случайная перестановка (Фишер — Йетс),
+/// после которой треки одного исполнителя по возможности разводятся, чтобы не шли подряд.
+fn shuffle_tracks(tracks: &mut [Track]) {
+    let mut x = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0x9E37_79B9_7F4A_7C15, |d| d.as_nanos() as u64)
+        | 1;
+    let mut next = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    for i in (1..tracks.len()).rev() {
+        tracks.swap(i, (next() % (i as u64 + 1)) as usize);
+    }
+    for i in 1..tracks.len() {
+        if tracks[i].artist == tracks[i - 1].artist {
+            if let Some(j) = (i + 1..tracks.len()).find(|&j| tracks[j].artist != tracks[i - 1].artist) {
+                tracks.swap(i, j);
+            }
+        }
+    }
+}
+
+/// Плейлист или альбом: в очередь идут все треки страницы, играем с выбранного.
+fn play_collection(row: usize) {
+    let pos = {
+        let mut s = st();
+        let track = |r: &Row| if let Row::Track(t) = r { Some(t.clone()) } else { None };
+        let rows = s.rows();
+        if row >= rows.len() {
+            return;
+        }
+        let mut pos = rows[..row].iter().filter_map(track).count();
+        let mut tracks: Vec<Track> = rows.iter().filter_map(track).collect();
+        s.unshuffled = None;
+        if s.shuffle && pos < tracks.len() {
+            // Выбранный трек играет первым, остальные — в случайном порядке.
+            s.unshuffled = Some(tracks.clone());
+            let chosen = tracks.remove(pos);
+            shuffle_tracks(&mut tracks);
+            tracks.insert(0, chosen);
+            pos = 0;
+        }
+        s.queue = tracks;
+        s.radio_gen += 1; // отменяем дозагрузку радио от прошлого трека
+        s.touch(false);
+        pos
+    };
+    play_index(pos);
+}
+
+fn toggle_shuffle() {
+    {
+        let mut s = st();
+        s.shuffle = !s.shuffle;
+        if s.shuffle {
+            // Перемешиваем только то, что ещё впереди.
+            let from = if s.started { s.pos + 1 } else { 0 };
+            if from < s.queue.len() {
+                s.unshuffled = Some(s.queue.clone());
+                shuffle_tracks(&mut s.queue[from..]);
+            }
+        } else if let Some(original) = s.unshuffled.take() {
+            let current = s.current().map(|t| t.id.clone());
+            s.pos = current.and_then(|id| original.iter().position(|t| t.id == id)).unwrap_or(0);
+            s.queue = original;
+        }
+        s.touch(false);
+        let on = s.shuffle;
+        drop(s);
+        save_pref("shuffle", on as u8 as f64);
+    }
+    refresh_ui();
+}
+
+/// Следующий трек. `auto` — трек доиграл сам (тогда учитывается повтор одного трека).
+fn advance(auto: bool) {
+    if debug() {
+        eprintln!("advance auto={auto}");
+    }
+    let (repeat, next) = {
+        let s = st();
+        let next = if s.pos + 1 < s.queue.len() {
+            Some(s.pos + 1)
+        } else if s.repeat == 1 && !s.queue.is_empty() {
+            Some(0)
+        } else {
+            None
+        };
+        (s.repeat, next)
+    };
+    if auto && repeat == 2 {
+        seek_exact(player(), 0.0);
+        msg![(); player(), c"play"];
+        update_now_playing();
+        return;
+    }
+    match next {
+        Some(i) => play_index(i),
+        None => {
+            st().playing = false;
+            msg![(); player(), c"pause"];
+            refresh_ui();
+        }
+    }
+}
+
+fn toggle() {
+    if debug() {
+        eprintln!("toggle");
+    }
+    if msg![Id; player(), c"currentItem"].is_null() {
+        let restart = {
+            let s = st();
+            (s.want.is_none() && !s.queue.is_empty()).then_some(s.pos)
+        };
+        if let Some(i) = restart {
+            play_index(i);
+        }
+        return;
+    }
+    let playing = {
+        let mut s = st();
+        s.playing = !s.playing;
+        s.playing
+    };
+    if playing {
+        msg![(); player(), c"play"];
+    } else {
+        msg![(); player(), c"pause"];
+    }
+    update_now_playing();
+    refresh_ui();
+}
+
+fn previous() {
+    let cur = msg![CMTime; player(), c"currentTime"].secs();
+    let pos = st().pos;
+    if cur > 3.0 || pos == 0 {
+        seek_to(0.0);
+    } else {
+        play_index(pos - 1);
+    }
+}
+
+fn seek_to(secs: f64) {
+    // С быстрой ссылки далеко не перемотать: ждём полный поток и начинаем с нужного места.
+    let wait_full = {
+        let mut s = st();
+        match s.interim.take() {
+            Some(id) => {
+                s.handover = None;
+                s.start_at = Some(secs);
+                s.want = Some(id);
+                s.status = tr("Загрузка трека…", "Loading track…").into();
+                true
+            }
+            None => false,
+        }
+    };
+    if wait_full {
+        stop_handover_timer();
+        clear_player(player());
+        clear_player(standby());
+        refresh_ui();
+    } else {
+        msg![(); player(), c"seekToTime:", CMTime::from_secs(secs) => CMTime];
+        update_now_playing();
+    }
+}
+
+// ---------- навигация ----------
+
+fn library_rows() -> Option<(Vec<Row>, Option<String>)> {
+    if !api::logged_in() {
+        return Some((vec![Row::Login], None));
+    }
+    let link = |id: &str, title: &str| Row::Link { id: id.into(), title: title.into(), sub: String::new(), thumb: String::new() };
+    let mut rows = vec![
+        Row::Header(tr("Медиатека", "Library").into()),
+        link("FEmusic_liked_videos", tr("Треки", "Songs")),
+        link("FEmusic_liked_albums", tr("Альбомы", "Albums")),
+        link("FEmusic_library_corpus_track_artists", tr("Исполнители", "Artists")),
+        Row::Header(tr("Плейлисты", "Playlists").into()),
+    ];
+    rows.extend(api::browse("FEmusic_liked_playlists")?.0.into_iter().filter(|r| matches!(r, Row::Link { .. })));
+    Some((rows, None))
+}
+
+fn track_ids(rows: &[Row]) -> Vec<String> {
+    rows.iter().filter_map(|r| if let Row::Track(t) = r { Some(t.id.clone()) } else { None }).collect()
+}
+
+/// Загрузить страницу в фоне. `root` — заменить содержимое вкладки, иначе открыть «вглубь».
+/// Первая порция показывается сразу, остальное длинного плейлиста дописывается следом.
+fn open_page(tab: usize, id: String, title: String, root: bool) {
+    let generation = {
+        let mut s = st();
+        s.nav_gen += 1;
+        s.status = tr("Загрузка…", "Loading…").into();
+        s.nav_gen
+    };
+    refresh_ui();
+    std::thread::spawn(move || {
+        let loaded = match id.as_str() {
+            "@library" => library_rows(),
+            "@search" => api::search(&title).map(|rows| (rows, None)),
+            _ => api::browse(&id),
+        };
+        let liked_page = id == "VLLM";
+        let mut more = None;
+        {
+            let mut s = st();
+            if s.nav_gen == generation {
+                match loaded {
+                    Some((mut rows, token)) if !rows.is_empty() => {
+                        if liked_page {
+                            let ids = track_ids(&rows);
+                            s.liked.extend(ids);
+                        }
+                        if !root {
+                            rows.insert(0, Row::Header(title));
+                        }
+                        s.page_seq += 1;
+                        let page = Page { id: s.page_seq, rows, collection: api::is_collection(&id) };
+                        more = token.map(|t| (page.id, t));
+                        if root { s.stacks[tab] = vec![page] } else { s.stacks[tab].push(page) }
+                        s.status.clear();
+                        s.touch(true);
+                    }
+                    Some(_) => s.status = tr("Здесь пусто", "Nothing here").into(),
+                    None => s.status = tr("Нет связи с YouTube Music", "Cannot reach YouTube Music").into(),
+                }
+            }
+        }
+        poke();
+        let Some((page_id, mut token)) = more else { return };
+        for _ in 0..40 {
+            let Some((rows, next)) = api::browse_more(&token) else { break };
+            if rows.is_empty() {
+                break;
+            }
+            {
+                let mut s = st();
+                if liked_page {
+                    let ids = track_ids(&rows);
+                    s.liked.extend(ids);
+                }
+                let Some(page) = s.stacks[tab].iter_mut().find(|p| p.id == page_id) else { return };
+                page.rows.extend(rows);
+                s.touch(false);
+            }
+            poke();
+            match next {
+                Some(next) => token = next,
+                None => break,
+            }
+        }
+    });
+}
+
+fn load_root(tab: usize) {
+    match tab {
+        HOME => open_page(HOME, "FEmusic_home".into(), String::new(), true),
+        LIBRARY => open_page(LIBRARY, "@library".into(), String::new(), true),
+        _ => refresh_ui(),
+    }
+}
+
+fn select_tab(tab: usize) {
+    let empty = {
+        let mut s = st();
+        s.tab = tab;
+        s.touch(true);
+        tab != QUEUE && tab != SEARCH && s.stacks[tab].is_empty()
+    };
+    if empty { load_root(tab) } else { refresh_ui() }
+}
+
+// ---------- интерфейс ----------
+
+fn tint(button: Id, on: bool) {
+    let color = if on { msg![Id; cls(c"NSColor"), c"controlAccentColor"] } else { null_mut() };
+    msg![(); button, c"setContentTintColor:", color => Id];
+}
+
+fn refresh_ui() {
+    let u = ui();
+    // Что делать с плеером: запустить полный поток, быструю ссылку либо начать подмену.
+    enum Go {
+        Full(String),
+        Quick(String),
+        Upgrade(String),
+        Nothing,
+    }
+    let go = {
+        let mut s = st();
+        match s.want.clone() {
+            Some(id) => {
+                if let Some(stream) = s.file(&id) {
+                    s.want = None;
+                    if s.interim.as_deref() == Some(&id) { Go::Upgrade(stream) } else { Go::Full(stream) }
+                } else if s.interim.is_none() && s.start_at.is_none() {
+                    match s.quick.remove(&id) {
+                        Some(file) => {
+                            s.interim = Some(id);
+                            Go::Quick(file)
+                        }
+                        None => Go::Nothing,
+                    }
+                } else {
+                    Go::Nothing
+                }
+            }
+            None => Go::Nothing,
+        }
+    };
+    match &go {
+        Go::Full(stream) | Go::Quick(stream) => start(stream),
+        Go::Upgrade(stream) => begin_handover(stream),
+        Go::Nothing => {}
+    }
+
+    let (track, status, playing, tab, can_back, liked, shuffle, repeat, autoplay, next, ver, scroll_top) = {
+        let mut s = st();
+        let track = s.current().cloned();
+        let autoplay = s.autoplay && s.tab == SEARCH && !s.stacks[SEARCH].is_empty();
+        if autoplay {
+            s.autoplay = false;
+        }
+        let next = if s.started && s.want.is_none() { s.queue.get(s.pos + 1).map(|t| t.id.clone()) } else { None };
+        let can_back = s.tab != QUEUE && s.stacks[s.tab].len() > 1;
+        let liked = track.as_ref().is_some_and(|t| s.liked.contains(&t.id));
+        let scroll_top = std::mem::take(&mut s.scroll_top);
+        (track, s.status.clone(), s.playing, s.tab, can_back, liked, s.shuffle, s.repeat, autoplay, next, s.rows_ver, scroll_top)
+    };
+    // Таблицу перечитываем, только если список действительно изменился.
+    if SHOWN_ROWS.swap(ver, Relaxed) != ver {
+        msg![(); u.table, c"reloadData"];
+        if scroll_top {
+            msg![(); u.table, c"scrollRowToVisible:", 0 => isize];
+        }
+    } else {
+        msg![(); u.table, c"setNeedsDisplay:", true => bool];
+    }
+    msg![(); u.tabs, c"setSelectedSegment:", tab as isize => isize];
+    msg![(); u.back, c"setEnabled:", can_back => bool];
+    match &track {
+        Some(t) => {
+            set_text(u.title, &t.title);
+            set_text(u.artist, &t.artist);
+            if t.dur > 0 {
+                set_text(u.t_dur, &fmt_time(t.dur as f64));
+            }
+        }
+        None => {
+            set_text(u.title, tr("Ничего не играет", "Nothing is playing"));
+            set_text(u.artist, tr("Двойной клик по треку — включить", "Double-click a track to play"));
+        }
+    }
+    set_text(u.status, &status);
+    msg![(); u.play_btn, c"setImage:", symbol(if playing { "pause.fill" } else { "play.fill" }) => Id];
+    msg![(); u.like_btn, c"setImage:", symbol(if liked { "heart.fill" } else { "heart" }) => Id];
+    tint(u.like_btn, liked);
+    tint(u.shuffle_btn, shuffle);
+    msg![(); u.repeat_btn, c"setImage:", symbol(if repeat == 2 { "repeat.1" } else { "repeat" }) => Id];
+    tint(u.repeat_btn, repeat != 0);
+    update_cover();
+    if let Some(id) = next {
+        resolve_async(id); // следующий трек готовим заранее, чтобы не было паузы
+    }
+    if autoplay {
+        let first = st().row(0);
+        if let Some(Row::Track(t)) = first {
+            start_radio(t);
+        }
+    }
+}
+
+extern "C" fn on_refresh(_: Id, _: Sel, _: Id) {
+    refresh_ui();
+}
+
+extern "C" fn quit_after_last_window(_: Id, _: Sel, _: Id) -> bool {
+    true
+}
+
+extern "C" fn row_count(_: Id, _: Sel, _: Id) -> isize {
+    st().row_count() as isize
+}
+
+extern "C" fn row_height(_: Id, _: Sel, _table: Id, row: isize) -> f64 {
+    if st().is_header(row as usize) { 36.0 } else { 44.0 }
+}
+
+extern "C" fn row_selectable(_: Id, _: Sel, _table: Id, row: isize) -> bool {
+    !st().is_header(row as usize)
+}
+
+extern "C" fn row_value(_: Id, _: Sel, _table: Id, column: Id, row: isize) -> Id {
+    let (item, current) = {
+        let s = st();
+        let Some(item) = s.row(row as usize) else { return null_mut() };
+        (item, s.current().map(|t| t.id.clone()))
+    };
+    if column == ui().art_column {
+        return match &item {
+            Row::Track(t) => image_for(&t.thumb),
+            Row::Link { thumb, .. } => image_for(thumb),
+            _ => null_mut(),
+        };
+    }
+    // Две строки: крупная и мелкая серая. У заголовка первая строка — тонкий отступ сверху.
+    let (line1, line2, big, small) = match item {
+        Row::Header(title) => (String::new(), title, 4.0, 15.0),
+        Row::Track(t) => {
+            let mark = if current.as_deref() == Some(&t.id) { "▶ " } else { "" };
+            let info = if t.dur > 0 { format!("{} · {}", t.artist, fmt_time(t.dur as f64)) } else { t.artist };
+            (format!("{mark}{}", t.title), info, 13.0, 11.0)
+        }
+        Row::Link { title, sub, .. } => (format!("{title}  ›"), sub, 13.0, 11.0),
+        Row::Login => (
+            tr("Войти в аккаунт Google  ›", "Sign in with Google  ›").to_string(),
+            tr("Появятся ваши плейлисты, лайки и рекомендации", "Get your playlists, likes and recommendations").to_string(),
+            13.0,
+            11.0,
+        ),
+    };
+    let header = big < 10.0;
+    let (n1, n2) = (line1.encode_utf16().count(), line2.encode_utf16().count());
+    let text = msg![Id; msg![Id; cls(c"NSMutableAttributedString"), c"alloc"],
+        c"initWithString:", ns(&format!("{line1}\n{line2}")) => Id];
+    let attr = |key: &str, value: Id, loc: usize, len: usize| {
+        msg![(); text, c"addAttribute:value:range:", ns(key) => Id, value => Id, Range { loc, len } => Range]
+    };
+    let font = |size: f64, bold: bool| {
+        if bold {
+            msg![Id; cls(c"NSFont"), c"boldSystemFontOfSize:", size => f64]
+        } else {
+            msg![Id; cls(c"NSFont"), c"systemFontOfSize:", size => f64]
+        }
+    };
+    attr("NSParagraphStyle", ui().para, 0, n1 + 1 + n2);
+    attr("NSFont", font(big, false), 0, n1 + 1);
+    attr("NSFont", font(small, header), n1 + 1, n2);
+    let color = if header { c"labelColor" } else { c"secondaryLabelColor" };
+    attr("NSColor", msg![Id; cls(c"NSColor"), color], n1 + 1, n2);
+    msg![Id; text, c"autorelease"]
+}
+
+extern "C" fn on_search(_: Id, _: Sel, sender: Id) {
+    let query = from_ns(msg![Id; sender, c"stringValue"]).trim().to_string();
+    if !query.is_empty() {
+        st().tab = SEARCH;
+        open_page(SEARCH, "@search".into(), query, true);
+    }
+}
+
+extern "C" fn on_focus_search(_: Id, _: Sel, _: Id) {
+    msg![bool; ui().window, c"makeFirstResponder:", ui().search => Id];
+}
+
+extern "C" fn on_tab(_: Id, _: Sel, sender: Id) {
+    select_tab(msg![isize; sender, c"selectedSegment"] as usize);
+}
+
+extern "C" fn on_back(_: Id, _: Sel, _: Id) {
+    {
+        let mut s = st();
+        let tab = s.tab;
+        if tab != QUEUE && s.stacks[tab].len() > 1 {
+            s.stacks[tab].pop();
+            s.touch(true);
+        }
+    }
+    refresh_ui();
+}
+
+extern "C" fn on_row(_: Id, _: Sel, sender: Id) {
+    let row = msg![isize; sender, c"clickedRow"];
+    if row < 0 {
+        return;
+    }
+    let row = row as usize;
+    let (item, tab, collection) = {
+        let s = st();
+        let collection = s.tab != QUEUE && s.stacks[s.tab].last().is_some_and(|p| p.collection);
+        (s.row(row), s.tab, collection)
+    };
+    match item {
+        Some(Row::Track(_)) if tab == QUEUE => play_index(row),
+        Some(Row::Track(_)) if collection => play_collection(row),
+        Some(Row::Track(t)) => start_radio(t),
+        Some(Row::Link { id, title, .. }) => open_page(tab, id, title, false),
+        Some(Row::Login) => login::start(ui().delegate),
+        _ => {}
+    }
+}
+
+extern "C" fn on_login(_: Id, _: Sel, _: Id) {
+    login::start(ui().delegate);
+}
+
+/// Вход выполнен: закрываем окно входа и показываем медиатеку.
+extern "C" fn on_login_done(_: Id, _: Sel, _: Id) {
+    login::close();
+    {
+        let mut s = st();
+        s.stacks[HOME].clear();
+        s.stacks[LIBRARY].clear();
+    }
+    select_tab(LIBRARY);
+}
+
+extern "C" fn on_logout(_: Id, _: Sel, _: Id) {
+    api::logout();
+    {
+        let mut s = st();
+        s.stacks[HOME].clear();
+        s.stacks[LIBRARY].clear();
+        s.liked.clear();
+    }
+    select_tab(HOME);
+}
+
+extern "C" fn on_like(_: Id, _: Sel, _: Id) {
+    if !api::logged_in() {
+        st().status = tr("Войдите в аккаунт, чтобы ставить лайки", "Sign in to like tracks").into();
+        refresh_ui();
+        return;
+    }
+    let (id, on) = {
+        let mut s = st();
+        let Some(id) = s.current().map(|t| t.id.clone()) else { return };
+        let on = !s.liked.contains(&id);
+        if on { s.liked.insert(id.clone()) } else { s.liked.remove(&id) };
+        (id, on)
+    };
+    refresh_ui();
+    std::thread::spawn(move || {
+        if !api::like(&id, on) {
+            let mut s = st();
+            if on { s.liked.remove(&id) } else { s.liked.insert(id) };
+            s.status = tr("Не удалось изменить лайк", "Could not change the like").into();
+            drop(s);
+            poke();
+        }
+    });
+}
+
+extern "C" fn on_shuffle(_: Id, _: Sel, _: Id) {
+    toggle_shuffle();
+}
+
+extern "C" fn on_repeat(_: Id, _: Sel, _: Id) {
+    let repeat = {
+        let mut s = st();
+        s.repeat = (s.repeat + 1) % 3;
+        s.status = [tr("Повтор выключен", "Repeat off"), tr("Повтор очереди", "Repeat queue"), tr("Повтор трека", "Repeat track")][s.repeat as usize].into();
+        s.repeat
+    };
+    save_pref("repeat", repeat as f64);
+    refresh_ui();
+}
+
+/// Переключить язык интерфейса (применяется при следующем запуске).
+extern "C" fn on_language(_: Id, _: Sel, _: Id) {
+    let defaults = msg![Id; cls(c"NSUserDefaults"), c"standardUserDefaults"];
+    msg![(); defaults, c"setObject:forKey:", ns(if is_ru() { "en" } else { "ru" }) => Id, ns("lang") => Id];
+    st().status = tr("Перезапустите приложение — язык сменится", "Restart the app to switch the language").into();
+    refresh_ui();
+}
+
+extern "C" fn on_eq_toggle(_: Id, _: Sel, _: Id) {
+    let panel = ui().eq_panel;
+    msg![(); panel, c"setHidden:", !msg![bool; panel, c"isHidden"] => bool];
+}
+
+/// Движок одной полосы эквалайзера (номер полосы — в tag).
+extern "C" fn on_eq(_: Id, _: Sel, sender: Id) {
+    let band = msg![isize; sender, c"tag"] as usize;
+    let db = msg![f64; sender, c"doubleValue"];
+    eq::set_gain(band, db);
+    save_pref(&format!("eq{band}"), db);
+    tint(ui().eq_btn, !eq::is_flat());
+}
+
+extern "C" fn on_eq_preset(_: Id, _: Sel, sender: Id) {
+    let index = msg![isize; sender, c"indexOfSelectedItem"];
+    let Some((_, _, gains)) = eq::PRESETS.get(index as usize) else { return };
+    for (band, &db) in gains.iter().enumerate() {
+        eq::set_gain(band, db);
+        save_pref(&format!("eq{band}"), db);
+        msg![(); ui().eq_sliders[band], c"setDoubleValue:", db => f64];
+    }
+    tint(ui().eq_btn, !eq::is_flat());
+}
+
+extern "C" fn on_play_pause(_: Id, _: Sel, _: Id) {
+    toggle();
+}
+extern "C" fn on_next(_: Id, _: Sel, _: Id) {
+    advance(false);
+}
+extern "C" fn on_prev(_: Id, _: Sel, _: Id) {
+    previous();
+}
+
+extern "C" fn on_seek(_: Id, _: Sel, sender: Id) {
+    seek_to(msg![f64; sender, c"doubleValue"]);
+}
+
+extern "C" fn on_volume(_: Id, _: Sel, sender: Id) {
+    let v = msg![f64; sender, c"doubleValue"];
+    for p in ui().players {
+        msg![(); p, c"setVolume:", v as f32 => f32];
+    }
+    st().volume = v;
+    save_pref("volume", v);
+}
+
+/// Дважды в секунду: позиция, конец трека, ошибки.
+extern "C" fn on_tick(_: Id, _: Sel, _: Id) {
+    let u = ui();
+    let p = player();
+    let item = msg![Id; p, c"currentItem"];
+    if item.is_null() {
+        return;
+    }
+    let cur = msg![CMTime; p, c"currentTime"].secs();
+    if msg![isize; item, c"status"] == 2 {
+        let err = from_ns(msg![Id; msg![Id; item, c"error"], c"localizedDescription"]);
+        if debug() {
+            eprintln!("player error: {err}");
+        }
+        {
+            let mut s = st();
+            let id = s.queue.get(s.pos).map(|t| t.id.clone());
+            match (s.interim.take(), id) {
+                // Быстрая ссылка не сработала — молча ждём полный поток.
+                (Some(interim), _) => {
+                    s.handover = None;
+                    if s.file(&interim).is_some() || s.resolving.contains(&interim) {
+                        s.start_at = Some(cur);
+                        s.want = Some(interim);
+                        s.status = tr("Загрузка трека…", "Loading track…").into();
+                    } else {
+                        s.playing = false;
+                        s.status = format!("{}: {err}", tr("Ошибка воспроизведения", "Playback error"));
+                    }
+                }
+                (None, id) => {
+                    if let Some(id) = id {
+                        s.files.remove(&id);
+                    }
+                    s.playing = false;
+                    s.status = format!("{}: {err}", tr("Ошибка воспроизведения", "Playback error"));
+                }
+            }
+        }
+        stop_handover_timer();
+        clear_player(p);
+        clear_player(standby());
+        refresh_ui();
+        return;
+    }
+    let (known, playing) = {
+        let s = st();
+        (s.queue.get(s.pos).map_or(0, |t| t.dur) as f64, s.playing)
+    };
+    // Длительность из метаданных надёжнее той, что сообщает плеер.
+    let dur = if known > 0.0 { known } else { msg![CMTime; item, c"duration"].secs() };
+    if dur > 0.0 {
+        msg![(); u.seek, c"setMaxValue:", dur => f64];
+        set_text(u.t_dur, &fmt_time(dur));
+    }
+    msg![(); u.seek, c"setDoubleValue:", cur => f64];
+    set_text(u.t_cur, &fmt_time(cur));
+    if debug() {
+        let (interim, want) = {
+            let s = st();
+            (s.interim.is_some(), s.want.is_some())
+        };
+        eprintln!(
+            "tick cur={cur:.1} rate={} control={} player={} interim={interim} want={want}",
+            msg![f32; p, c"rate"], msg![isize; p, c"timeControlStatus"], ACTIVE.load(Relaxed)
+        );
+    }
+    if playing && known > 0.0 && cur >= known - 0.4 {
+        advance(true);
+    }
+}
+
+extern "C" fn on_ended(_: Id, _: Sel, note: Id) {
+    // Быстрая ссылка заканчивается раньше трека — это не конец песни.
+    if st().interim.is_some() {
+        return;
+    }
+    if msg![Id; note, c"object"] == msg![Id; player(), c"currentItem"] {
+        advance(true);
+    }
+}
+
+// Медиаклавиши и виджет «Исполняется» (MPRemoteCommandCenter). 0 = успех.
+extern "C" fn remote_toggle(_: Id, _: Sel, _: Id) -> isize {
+    toggle();
+    0
+}
+extern "C" fn remote_play(_: Id, _: Sel, _: Id) -> isize {
+    if !st().playing {
+        toggle();
+    }
+    0
+}
+extern "C" fn remote_pause(_: Id, _: Sel, _: Id) -> isize {
+    if st().playing {
+        toggle();
+    }
+    0
+}
+extern "C" fn remote_next(_: Id, _: Sel, _: Id) -> isize {
+    advance(false);
+    0
+}
+extern "C" fn remote_prev(_: Id, _: Sel, _: Id) -> isize {
+    previous();
+    0
+}
+
+fn submenu(main_menu: Id, title: &str, items: &[(&str, &CStr, &str)]) {
+    let holder = msg![Id; cls(c"NSMenuItem"), c"new"];
+    msg![(); main_menu, c"addItem:", holder => Id];
+    let menu = msg![Id; msg![Id; cls(c"NSMenu"), c"alloc"], c"initWithTitle:", ns(title) => Id];
+    msg![(); holder, c"setSubmenu:", menu => Id];
+    for &(name, action, key) in items {
+        let item = msg![Id; msg![Id; cls(c"NSMenuItem"), c"alloc"], c"initWithTitle:action:keyEquivalent:",
+            ns(name) => Id, sel(action) => Sel, ns(key) => Id];
+        msg![(); menu, c"addItem:", item => Id];
+    }
+}
+
+/// Маски автоподгонки: 1 — плавающий левый край, 2 — тянется по ширине, 8 — плавающий низ, 16 — по высоте.
+fn place(parent: Id, view: Id, frame: Rect, mask: usize) -> Id {
+    msg![(); view, c"setFrame:", frame => Rect];
+    msg![(); view, c"setAutoresizingMask:", mask => usize];
+    msg![(); parent, c"addSubview:", view => Id];
+    view
+}
+
+/// Плавающая панель Liquid Glass (macOS 26+); на старых системах — обычное размытие.
+/// Возвращает саму панель и вид, в который кладётся содержимое.
+fn glass_panel(parent: Id, frame: Rect, mask: usize, radius: f64) -> (Id, Id) {
+    let content = msg![Id; cls(c"NSView"), c"new"];
+    // Размер задаём до добавления содержимого, иначе автоподгонка растянет его от нуля.
+    msg![(); content, c"setFrame:", Rect { x: 0.0, y: 0.0, w: frame.w, h: frame.h } => Rect];
+    let glass = cls(c"NSGlassEffectView");
+    let panel = if !glass.is_null() {
+        let panel = msg![Id; glass, c"new"];
+        msg![(); panel, c"setFrame:", frame => Rect];
+        msg![(); panel, c"setCornerRadius:", radius => f64];
+        msg![(); panel, c"setContentView:", content => Id];
+        panel
+    } else {
+        let panel = msg![Id; cls(c"NSVisualEffectView"), c"new"];
+        msg![(); panel, c"setFrame:", frame => Rect];
+        msg![(); panel, c"setMaterial:", 6 => isize];
+        msg![(); panel, c"setBlendingMode:", 1 => isize];
+        msg![(); panel, c"setState:", 1 => isize];
+        msg![(); panel, c"setWantsLayer:", true => bool];
+        let layer = msg![Id; panel, c"layer"];
+        msg![(); layer, c"setCornerRadius:", radius => f64];
+        msg![(); layer, c"setMasksToBounds:", true => bool];
+        msg![(); content, c"setAutoresizingMask:", 2 | 16 => usize];
+        msg![(); panel, c"addSubview:", content => Id];
+        panel
+    };
+    place(parent, panel, frame, mask);
+    (panel, content)
+}
+
+fn label(parent: Id, frame: Rect, mask: usize, font: Id, color: &CStr) -> Id {
+    let l = msg![Id; cls(c"NSTextField"), c"labelWithString:", ns("") => Id];
+    msg![(); l, c"setFont:", font => Id];
+    msg![(); l, c"setLineBreakMode:", 4 => usize]; // обрезать хвост многоточием
+    msg![(); l, c"setTextColor:", msg![Id; cls(c"NSColor"), color] => Id];
+    place(parent, l, frame, mask)
+}
+
+fn main() {
+    unsafe { objc_autoreleasePoolPush() };
+    disable_http_cache();
+    api::clear_cache();
+    api::load_session();
+    let app = msg![Id; cls(c"NSApplication"), c"sharedApplication"];
+    msg![bool; app, c"setActivationPolicy:", 0 => isize];
+
+    // Один объект-делегат на всё: приложение, таблица, кнопки, таймеры, медиаклавиши, окно входа.
+    let class = unsafe { objc_allocateClassPair(cls(c"NSObject"), c"RTMDelegate".as_ptr(), 0) };
+    let add = |name: &CStr, imp: *const c_void, types: &CStr| add_method(class, name, imp, types);
+    let (v, q) = (c"v@:@", c"q@:@");
+    add(c"applicationShouldTerminateAfterLastWindowClosed:", quit_after_last_window as *const c_void, c"B@:@");
+    add(c"numberOfRowsInTableView:", row_count as *const c_void, q);
+    add(c"tableView:objectValueForTableColumn:row:", row_value as *const c_void, c"@@:@@q");
+    add(c"tableView:heightOfRow:", row_height as *const c_void, c"d@:@q");
+    add(c"tableView:shouldSelectRow:", row_selectable as *const c_void, c"B@:@q");
+    add(c"refresh:", on_refresh as *const c_void, v);
+    add(c"redraw:", on_redraw as *const c_void, v);
+    add(c"onSearch:", on_search as *const c_void, v);
+    add(c"onFocusSearch:", on_focus_search as *const c_void, v);
+    add(c"onTab:", on_tab as *const c_void, v);
+    add(c"onBack:", on_back as *const c_void, v);
+    add(c"onRow:", on_row as *const c_void, v);
+    add(c"onLogin:", on_login as *const c_void, v);
+    add(c"onLogout:", on_logout as *const c_void, v);
+    add(c"onLike:", on_like as *const c_void, v);
+    add(c"onShuffle:", on_shuffle as *const c_void, v);
+    add(c"onRepeat:", on_repeat as *const c_void, v);
+    add(c"onEqToggle:", on_eq_toggle as *const c_void, v);
+    add(c"onLanguage:", on_language as *const c_void, v);
+    add(c"onEq:", on_eq as *const c_void, v);
+    add(c"onEqPreset:", on_eq_preset as *const c_void, v);
+    add(c"onPlayPause:", on_play_pause as *const c_void, v);
+    add(c"onNext:", on_next as *const c_void, v);
+    add(c"onPrev:", on_prev as *const c_void, v);
+    add(c"onSeek:", on_seek as *const c_void, v);
+    add(c"onVolume:", on_volume as *const c_void, v);
+    add(c"onTick:", on_tick as *const c_void, v);
+    add(c"onHandover:", on_handover as *const c_void, v);
+    add(c"onEnded:", on_ended as *const c_void, v);
+    add(c"remoteToggle:", remote_toggle as *const c_void, q);
+    add(c"remotePlay:", remote_play as *const c_void, q);
+    add(c"remotePause:", remote_pause as *const c_void, q);
+    add(c"remoteNext:", remote_next as *const c_void, q);
+    add(c"remotePrev:", remote_prev as *const c_void, q);
+    add(c"webView:didFinishNavigation:", login::nav_finished as *const c_void, c"v@:@@");
+    add(c"windowWillClose:", login::will_close as *const c_void, v);
+    add(c"loginCleanup:", login::cleanup as *const c_void, v);
+    add(c"loginDone:", on_login_done as *const c_void, v);
+    unsafe { objc_registerClassPair(class) };
+    let delegate = msg![Id; class, c"new"];
+    msg![(); app, c"setDelegate:", delegate => Id];
+
+    let menu = msg![Id; cls(c"NSMenu"), c"new"];
+    submenu(menu, APP, &[
+        (tr("Войти в аккаунт…", "Sign in…"), c"onLogin:", ""),
+        (tr("Выйти из аккаунта", "Sign out"), c"onLogout:", ""),
+        (tr("Switch to English", "Переключить на русский"), c"onLanguage:", ""),
+        (tr("Скрыть", "Hide"), c"hide:", "h"),
+        (tr("Завершить", "Quit"), c"terminate:", "q"),
+    ]);
+    submenu(menu, tr("Правка", "Edit"), &[
+        (tr("Отменить", "Undo"), c"undo:", "z"),
+        (tr("Вырезать", "Cut"), c"cut:", "x"),
+        (tr("Копировать", "Copy"), c"copy:", "c"),
+        (tr("Вставить", "Paste"), c"paste:", "v"),
+        (tr("Выбрать всё", "Select All"), c"selectAll:", "a"),
+    ]);
+    submenu(menu, tr("Управление", "Controls"), &[
+        (tr("Пауза / Играть", "Play / Pause"), c"onPlayPause:", "p"),
+        (tr("Следующий", "Next"), c"onNext:", "n"),
+        (tr("Предыдущий", "Previous"), c"onPrev:", "b"),
+        (tr("Перемешать", "Shuffle"), c"onShuffle:", "s"),
+        (tr("Повтор", "Repeat"), c"onRepeat:", "r"),
+        (tr("Эквалайзер", "Equalizer"), c"onEqToggle:", "e"),
+        (tr("Нравится", "Like"), c"onLike:", "l"),
+        (tr("Назад", "Back"), c"onBack:", "["),
+        (tr("Поиск", "Search"), c"onFocusSearch:", "f"),
+    ]);
+    submenu(menu, tr("Окно", "Window"), &[
+        (tr("Свернуть", "Minimize"), c"performMiniaturize:", "m"),
+        (tr("Закрыть", "Close"), c"performClose:", "w"),
+    ]);
+    msg![(); app, c"setMainMenu:", menu => Id];
+
+    // Окно: содержимое на всю высоту, под ним — системное размытие того, что позади окна.
+    let frame = Rect { x: 0.0, y: 0.0, w: 420.0, h: 680.0 };
+    let window = msg![Id; msg![Id; cls(c"NSWindow"), c"alloc"], c"initWithContentRect:styleMask:backing:defer:",
+        frame => Rect, 15 | (1 << 15) => usize, 2 => usize, false => bool];
+    msg![(); window, c"setTitle:", ns(APP) => Id];
+    msg![(); window, c"setTitlebarAppearsTransparent:", true => bool];
+    msg![(); window, c"setTitleVisibility:", 1 => isize];
+    msg![(); window, c"setMovableByWindowBackground:", true => bool];
+    let dark = msg![Id; cls(c"NSAppearance"), c"appearanceNamed:", ns("NSAppearanceNameVibrantDark") => Id];
+    msg![(); window, c"setAppearance:", dark => Id];
+    msg![(); window, c"setContentMinSize:", Size { w: 400.0, h: 420.0 } => Size];
+    let glass = msg![Id; cls(c"NSVisualEffectView"), c"new"];
+    msg![(); glass, c"setMaterial:", 13 => isize]; // HUD — самый прозрачный из системных
+    msg![(); glass, c"setBlendingMode:", 0 => isize]; // размывать то, что за окном
+    msg![(); glass, c"setState:", 1 => isize]; // и когда окно неактивно
+    msg![(); window, c"setContentView:", glass => Id];
+    msg![(); window, c"center"];
+    msg![bool; window, c"setFrameAutosaveName:", ns("player2") => Id];
+    let root = glass;
+    // Сохранённый размер окна мог отличаться — раскладываем от фактического.
+    let b = msg![Rect; root, c"bounds"];
+    let (w, h) = (b.w, b.h);
+
+    // Список занимает всё окно, а панели управления из стекла плавают поверх него:
+    // строки прокручиваются под ними и преломляются.
+    let clear = msg![Id; cls(c"NSColor"), c"clearColor"];
+    let scroll = msg![Id; cls(c"NSScrollView"), c"new"];
+    place(root, scroll, Rect { x: 0.0, y: 0.0, w, h }, 2 | 16);
+    msg![(); scroll, c"setHasVerticalScroller:", true => bool];
+    msg![(); scroll, c"setDrawsBackground:", false => bool];
+    msg![(); scroll, c"setAutomaticallyAdjustsContentInsets:", false => bool];
+    msg![(); scroll, c"setContentInsets:", EdgeInsets { top: 114.0, left: 0.0, bottom: 150.0, right: 0.0 } => EdgeInsets];
+    let table = msg![Id; cls(c"NSTableView"), c"new"];
+    let new_column = |name: &str, width: f64, resizable: bool| {
+        let c = msg![Id; msg![Id; cls(c"NSTableColumn"), c"alloc"], c"initWithIdentifier:", ns(name) => Id];
+        msg![(); c, c"setEditable:", false => bool];
+        msg![(); c, c"setWidth:", width => f64];
+        msg![(); c, c"setResizingMask:", resizable as usize => usize];
+        msg![(); table, c"addTableColumn:", c => Id];
+        c
+    };
+    let art_column = new_column("art", 38.0, false);
+    msg![(); art_column, c"setMinWidth:", 38.0 => f64];
+    msg![(); art_column, c"setMaxWidth:", 38.0 => f64];
+    let image_cell = msg![Id; cls(c"NSImageCell"), c"new"];
+    msg![(); art_column, c"setDataCell:", image_cell => Id];
+    let text_column = new_column("track", w - 100.0, true);
+    msg![(); msg![Id; text_column, c"dataCell"], c"setWraps:", true => bool];
+    msg![(); table, c"setHeaderView:", null_mut() => Id];
+    msg![(); table, c"setBackgroundColor:", clear => Id];
+    msg![(); table, c"setStyle:", 2 => isize]; // скруглённое выделение с отступами
+    msg![(); table, c"setIntercellSpacing:", Size { w: 8.0, h: 6.0 } => Size];
+    msg![(); table, c"setColumnAutoresizingStyle:", 4 => usize]; // тянется только последняя колонка
+    msg![(); table, c"setDataSource:", delegate => Id];
+    msg![(); table, c"setDelegate:", delegate => Id];
+    msg![(); table, c"setTarget:", delegate => Id];
+    msg![(); table, c"setDoubleAction:", sel(c"onRow:") => Sel];
+    msg![(); scroll, c"setDocumentView:", table => Id];
+    msg![(); table, c"sizeLastColumnToFit"];
+
+    let button = |parent: Id, icon: &str, action: &CStr, frame: Rect, mask: usize| {
+        let b = msg![Id; cls(c"NSButton"), c"buttonWithImage:target:action:",
+            symbol(icon) => Id, delegate => Id, sel(action) => Sel];
+        msg![(); b, c"setBordered:", false => bool];
+        place(parent, b, frame, mask)
+    };
+    let pw = w - 16.0; // ширина панелей
+
+    // Верхняя панель (под прозрачным заголовком окна): вкладки, «назад», поиск.
+    let (_, top) = glass_panel(root, Rect { x: 8.0, y: h - 108.0, w: pw, h: 76.0 }, 2 | 8, 18.0);
+    let names = [
+        ns(tr("Главная", "Home")),
+        ns(tr("Поиск", "Search")),
+        ns(tr("Медиатека", "Library")),
+        ns(tr("Очередь", "Queue")),
+    ];
+    let labels = msg![Id; cls(c"NSArray"), c"arrayWithObjects:count:", names.as_ptr() => *const Id, names.len() => usize];
+    let tabs = msg![Id; cls(c"NSSegmentedControl"), c"segmentedControlWithLabels:trackingMode:target:action:",
+        labels => Id, 0 => usize, delegate => Id, sel(c"onTab:") => Sel];
+    place(top, tabs, Rect { x: 10.0, y: 42.0, w: pw - 20.0, h: 24.0 }, 2);
+    let back = button(top, "chevron.left", c"onBack:", Rect { x: 6.0, y: 8.0, w: 28.0, h: 28.0 }, 0);
+    let search = msg![Id; cls(c"NSSearchField"), c"new"];
+    place(top, search, Rect { x: 38.0, y: 8.0, w: pw - 48.0, h: 28.0 }, 2);
+    msg![(); search, c"setPlaceholderString:", ns(tr("Трек, исполнитель, альбом…", "Song, artist, album…")) => Id];
+    msg![(); msg![Id; search, c"cell"], c"setSendsWholeSearchString:", true => bool];
+    msg![(); search, c"setTarget:", delegate => Id];
+    msg![(); search, c"setAction:", sel(c"onSearch:") => Sel];
+
+    // Нижняя панель: обложка, что играет, лайк, перемотка, кнопки, громкость.
+    let (_, bar) = glass_panel(root, Rect { x: 8.0, y: 8.0, w: pw, h: 134.0 }, 2, 22.0);
+    let bold = msg![Id; cls(c"NSFont"), c"boldSystemFontOfSize:", 14.0 => f64];
+    let small = msg![Id; cls(c"NSFont"), c"systemFontOfSize:", 12.0 => f64];
+    let tiny = msg![Id; cls(c"NSFont"), c"systemFontOfSize:", 10.0 => f64];
+    let digits = msg![Id; cls(c"NSFont"), c"monospacedDigitSystemFontOfSize:weight:", 11.0 => f64, 0.0 => f64];
+
+    let cover = msg![Id; cls(c"NSImageView"), c"new"];
+    place(bar, cover, Rect { x: 10.0, y: 68.0, w: 56.0, h: 56.0 }, 0);
+    msg![(); cover, c"setImageScaling:", 3 => usize]; // вписать пропорционально
+    msg![(); cover, c"setWantsLayer:", true => bool];
+    let layer = msg![Id; cover, c"layer"];
+    msg![(); layer, c"setCornerRadius:", 8.0 => f64];
+    msg![(); layer, c"setMasksToBounds:", true => bool];
+
+    let title = label(bar, Rect { x: 76.0, y: 104.0, w: pw - 76.0 - 46.0, h: 20.0 }, 2, bold, c"labelColor");
+    let artist = label(bar, Rect { x: 76.0, y: 85.0, w: pw - 76.0 - 46.0, h: 18.0 }, 2, small, c"secondaryLabelColor");
+    let status = label(bar, Rect { x: 76.0, y: 68.0, w: pw - 76.0 - 10.0, h: 14.0 }, 2, tiny, c"tertiaryLabelColor");
+    let t_cur = label(bar, Rect { x: 10.0, y: 44.0, w: 44.0, h: 16.0 }, 0, digits, c"secondaryLabelColor");
+    let t_dur = label(bar, Rect { x: pw - 54.0, y: 44.0, w: 44.0, h: 16.0 }, 1, digits, c"secondaryLabelColor");
+    msg![(); t_dur, c"setAlignment:", 1 => usize]; // по правому краю
+    set_text(t_cur, "0:00");
+    set_text(t_dur, "0:00");
+
+    let seek = msg![Id; cls(c"NSSlider"), c"sliderWithValue:minValue:maxValue:target:action:",
+        0.0 => f64, 0.0 => f64, 1.0 => f64, delegate => Id, sel(c"onSeek:") => Sel];
+    place(bar, seek, Rect { x: 56.0, y: 42.0, w: pw - 112.0, h: 20.0 }, 2);
+    msg![(); seek, c"setContinuous:", false => bool];
+
+    let like_btn = button(bar, "heart", c"onLike:", Rect { x: pw - 42.0, y: 92.0, w: 32.0, h: 32.0 }, 1);
+    let control = |icon: &str, action: &CStr, dx: f64| {
+        button(bar, icon, action, Rect { x: pw / 2.0 + dx, y: 5.0, w: 40.0, h: 32.0 }, 1 | 4)
+    };
+    let eq_btn = button(bar, "slider.vertical.3", c"onEqToggle:", Rect { x: 8.0, y: 5.0, w: 36.0, h: 32.0 }, 0);
+    let shuffle_btn = control("shuffle", c"onShuffle:", -120.0);
+    control("backward.fill", c"onPrev:", -70.0);
+    let play_btn = control("play.fill", c"onPlayPause:", -20.0);
+    control("forward.fill", c"onNext:", 30.0);
+    let repeat_btn = control("repeat", c"onRepeat:", 80.0);
+
+    // YTM_MUTE=1 — беззвучный прогон для самопроверки.
+    let volume = if std::env::var_os("YTM_MUTE").is_some() { 0.0 } else { load_pref("volume", 1.0) };
+    let vol = msg![Id; cls(c"NSSlider"), c"sliderWithValue:minValue:maxValue:target:action:",
+        volume => f64, 0.0 => f64, 1.0 => f64, delegate => Id, sel(c"onVolume:") => Sel];
+    place(bar, vol, Rect { x: pw - 74.0, y: 11.0, w: 64.0, h: 20.0 }, 1);
+
+    // Панель эквалайзера: всплывает над нижней панелью по кнопке.
+    let (eq_panel, eq_box) = glass_panel(root, Rect { x: 8.0, y: 150.0, w: pw, h: 172.0 }, 2, 18.0);
+    msg![(); eq_panel, c"setHidden:", std::env::var_os("YTM_EQ").is_none() => bool];
+    let presets = msg![Id; msg![Id; cls(c"NSPopUpButton"), c"alloc"], c"initWithFrame:pullsDown:",
+        Rect { x: 10.0, y: 138.0, w: 180.0, h: 26.0 } => Rect, false => bool];
+    for (ru, en, _) in eq::PRESETS {
+        msg![(); presets, c"addItemWithTitle:", ns(tr(ru, en)) => Id];
+    }
+    msg![(); presets, c"setTarget:", delegate => Id];
+    msg![(); presets, c"setAction:", sel(c"onEqPreset:") => Sel];
+    msg![(); eq_box, c"addSubview:", presets => Id];
+    let step = (pw - 28.0) / 10.0;
+    let mut eq_sliders = [null_mut(); 10];
+    for band in 0..10 {
+        let db = load_pref(&format!("eq{band}"), 0.0);
+        eq::set_gain(band, db);
+        let slider = msg![Id; cls(c"NSSlider"), c"sliderWithValue:minValue:maxValue:target:action:",
+            db => f64, -eq::MAX_DB => f64, eq::MAX_DB => f64, delegate => Id, sel(c"onEq:") => Sel];
+        msg![(); slider, c"setVertical:", true => bool];
+        msg![(); slider, c"setTag:", band as isize => isize];
+        let x = 14.0 + step * band as f64 + (step - 22.0) / 2.0;
+        place(eq_box, slider, Rect { x, y: 26.0, w: 22.0, h: 106.0 }, 0);
+        let name = label(eq_box, Rect { x: 14.0 + step * band as f64, y: 6.0, w: step, h: 14.0 }, 0, tiny, c"secondaryLabelColor");
+        msg![(); name, c"setAlignment:", 2 => usize]; // по центру
+        set_text(name, eq::LABELS[band]);
+        eq_sliders[band] = slider;
+    }
+    // Если сохранённые настройки совпадают с пресетом — показываем его название.
+    let saved: Vec<f64> = (0..10).map(eq::gain).collect();
+    if let Some(index) = eq::PRESETS.iter().position(|(_, _, gains)| gains[..] == saved[..]) {
+        msg![(); presets, c"selectItemAtIndex:", index as isize => isize];
+    }
+    tint(eq_btn, !eq::is_flat());
+
+    let players = [msg![Id; cls(c"AVPlayer"), c"new"], msg![Id; cls(c"AVPlayer"), c"new"]];
+    for p in players {
+        msg![(); p, c"setVolume:", volume as f32 => f32];
+    }
+    {
+        let mut s = st();
+        s.volume = volume;
+        s.shuffle = load_pref("shuffle", 0.0) > 0.5;
+        s.repeat = load_pref("repeat", 0.0) as u8 % 3;
+    }
+
+    let para = msg![Id; cls(c"NSMutableParagraphStyle"), c"new"];
+    msg![(); para, c"setLineBreakMode:", 4 => usize];
+
+    let _ = UI.set(Ui {
+        window, search, back, tabs, table, art_column, title, artist, status, t_cur, t_dur, seek,
+        play_btn, like_btn, shuffle_btn, repeat_btn, eq_btn, eq_panel, eq_sliders, cover, players, delegate, para,
+    });
+    for _ in 0..4 {
+        std::thread::spawn(image_worker);
+    }
+
+    msg![Id; cls(c"NSTimer"), c"scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:",
+        0.5 => f64, delegate => Id, sel(c"onTick:") => Sel, null_mut() => Id, true => bool];
+    let notifications = msg![Id; cls(c"NSNotificationCenter"), c"defaultCenter"];
+    msg![(); notifications, c"addObserver:selector:name:object:",
+        delegate => Id, sel(c"onEnded:") => Sel, unsafe { AVPlayerItemDidPlayToEndTimeNotification } => Id, null_mut() => Id];
+
+    let remote = msg![Id; cls(c"MPRemoteCommandCenter"), c"sharedCommandCenter"];
+    for (command, action) in [
+        (c"togglePlayPauseCommand", c"remoteToggle:"),
+        (c"playCommand", c"remotePlay:"),
+        (c"pauseCommand", c"remotePause:"),
+        (c"nextTrackCommand", c"remoteNext:"),
+        (c"previousTrackCommand", c"remotePrev:"),
+    ] {
+        msg![(); msg![Id; remote, command], c"addTarget:action:", delegate => Id, sel(action) => Sel];
+    }
+
+    msg![(); window, c"makeKeyAndOrderFront:", null_mut() => Id];
+    msg![(); app, c"activateIgnoringOtherApps:", true => bool];
+
+    // Для самопроверки: YTM_TEST="запрос" — найти и сразу включить первый трек;
+    // YTM_TAB=2 — открыть при запуске указанную вкладку; YTM_OPEN=<id> — открыть страницу;
+    // YTM_LOGIN=1 — сразу показать окно входа; YTM_EQ=1 — показать панель эквалайзера.
+    if let Ok(query) = std::env::var("YTM_TEST") {
+        let mut s = st();
+        s.autoplay = true;
+        s.tab = SEARCH;
+        drop(s);
+        set_text(search, &query);
+        open_page(SEARCH, "@search".into(), query, true);
+    } else {
+        select_tab(std::env::var("YTM_TAB").ok().and_then(|t| t.parse().ok()).filter(|t| *t <= QUEUE).unwrap_or(HOME));
+    }
+    if let Ok(id) = std::env::var("YTM_OPEN") {
+        open_page(HOME, id, "Test".into(), false);
+    }
+    if std::env::var_os("YTM_LOGIN").is_some() {
+        login::start(delegate);
+    }
+    msg![(); app, c"run"];
+}

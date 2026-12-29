@@ -1,0 +1,108 @@
+# Architecture
+
+RusTube Music is about 2,600 lines of Rust in five files. There is no GUI framework,
+no async runtime and no Objective-C bindings crate. The only dependency is `serde_json`.
+
+```
+src/
+  main.rs   window, lists, playback logic, queue, shuffle, all UI callbacks
+  api.rs    YouTube Music API client, session, track download
+  eq.rs     10-band equalizer running inside the system audio pipeline
+  login.rs  Google sign-in window
+  objc.rs   small glue layer over the Objective-C runtime + in-process HTTP
+tools/
+  make_art.swift   draws the icon and the mascots (run only when changing the art)
+```
+
+## Talking to macOS without bindings (`objc.rs`)
+
+Everything goes through one macro that casts `objc_msgSend` to a typed function pointer:
+
+```rust
+let window = msg![Id; cls(c"NSWindow"), c"alloc"];
+msg![(); window, c"setTitle:", ns("RusTube Music") => Id];
+```
+
+One Objective-C class (`RTMDelegate`) is created at runtime and receives every callback:
+table data source, button actions, timers, media keys, sign-in navigation.
+This keeps the binary under half a megabyte, at the price of no compile-time checks on
+selectors and argument types — a wrong type is a crash, not a compiler error.
+
+## Data (`api.rs`)
+
+The app speaks "InnerTube", the internal JSON API of music.youtube.com, as the `WEB_REMIX` client.
+
+- Responses are huge and their layout changes often, so nothing is parsed by fixed paths.
+  `walk()` goes through the JSON in document order and turns it into a flat list of rows:
+  header, track, link (playlist / album / artist). The same function renders the home feed,
+  the library, playlists, albums and artist pages.
+- Long playlists arrive in pages. The first page is shown immediately, the rest is appended
+  in the background.
+- HTTP runs in-process through Foundation, so connections are reused. Cookies handling and the
+  on-disk response cache are switched off.
+
+## Playback
+
+YouTube does not hand out a plain, complete audio URL to an anonymous client, so playback has
+two stages:
+
+1. **Instant start.** The iOS client API returns a direct URL from which YouTube serves only the
+   first megabyte (about a minute of audio). The app downloads that megabyte in ~0.3 s and starts
+   playing it from a temporary file.
+2. **Full track.** In parallel `yt-dlp` downloads the whole track (AAC, itag 140) to a temporary
+   file. This takes several seconds.
+3. **Seamless handover.** A second, standby `AVPlayer` opens the full file, pauses a couple of
+   seconds ahead of the current position, and starts exactly when the active player reaches that
+   point. The two players then swap roles.
+
+The next track in the queue is downloaded in advance, so moving on is instant.
+Only the last ten tracks are kept on disk; the folder is wiped on every launch.
+
+Playing local files instead of a network stream is what makes the equalizer possible:
+`AVPlayer` does not allow audio processing on HLS streams.
+
+## Equalizer (`eq.rs`)
+
+An `MTAudioProcessingTap` is attached to every player item. Its callback receives 32-bit float
+PCM and runs ten peaking biquad filters per channel (coefficients from the RBJ "Audio EQ Cookbook").
+Gains live in atomics; the audio thread recomputes coefficients when a version counter changes.
+A pre-gain proportional to the largest boost prevents clipping.
+
+## Shuffle
+
+Not the playlist order YouTube returns. It is a Fisher–Yates permutation driven by a xorshift
+generator, followed by a pass that moves tracks apart when the same artist would play twice in a
+row. Turning shuffle off restores the original order around the current track.
+
+## Sign-in (`login.rs`)
+
+A `WKWebView` with an in-memory data store shows the regular Google sign-in page. When the page
+lands on music.youtube.com, the app reads the cookies for `youtube.com`, saves them and closes the
+window. WebKit is `dlopen`-ed only for this window, so it costs nothing in normal use.
+
+Every API request is then signed the way the website does it:
+`Authorization: SAPISIDHASH <time>_<sha1(time + " " + SAPISID + " " + origin)>`.
+
+## Threads and state
+
+- The main thread owns every AppKit object.
+- Network calls, `yt-dlp` and image decoding run on plain `std::thread`s.
+- All shared state is one `Mutex<State>`. The lock is never held across an AppKit call, because
+  AppKit can call back into the data source synchronously.
+- Background threads never touch the UI; they change the state and ask the main thread to refresh
+  with `performSelectorOnMainThread`.
+
+## Debug switches
+
+Environment variables, useful when hacking on the player:
+
+| Variable | Effect |
+|---|---|
+| `YTM_DEBUG=1` | log playback events to stderr |
+| `YTM_TEST="query"` | search and play the first result on launch |
+| `YTM_MUTE=1` | start with volume 0 |
+| `YTM_TAB=0..3` | open a given tab on launch |
+| `YTM_OPEN=<browseId>` | open a page on launch |
+| `YTM_EQ=1` | show the equalizer panel on launch |
+| `YTM_NOQUICK=1` | disable instant start |
+| `YTM_LOGIN=1` | show the sign-in window on launch |

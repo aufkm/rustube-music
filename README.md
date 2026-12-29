@@ -1,0 +1,138 @@
+<p align="center"><img src="assets/banner.png" alt="RusTube Music" width="820"></p>
+
+# RusTube Music
+
+A lightweight native YouTube Music player for macOS, written in Rust.
+
+**YouTube should be ashamed that they can't ship a lightweight app themselves.**
+Their "desktop app" is a browser tab that eats about half a gigabyte of RAM to play a song.
+This is a real native window: no browser engine, no Electron, one half-megabyte binary.
+
+<p align="center"><img src="assets/screenshot.png" alt="Screenshot" width="360"></p>
+
+| | YouTube Music in a browser | RusTube Music |
+|---|---|---|
+| Memory | ~500 MB | ~30 MB |
+| Size | a whole browser | 0.5 MB binary (1.4 MB app with the icon) |
+| Engine | Chromium / WebKit | AppKit + AVPlayer |
+
+Measured on the author's Mac (Apple Silicon, macOS 26). Your numbers will differ a little.
+
+## Features
+
+- **Home, search, your library** — playlists, liked songs, albums, artists
+- **Plays like the real thing** — whole playlists and albums in order; a single track starts a radio of similar music
+- **Instant start** — a track begins playing right away and is swapped to the full file without a gap
+- **10-band equalizer** with presets, applied to the actual audio
+- **Its own shuffle** — a fair random order that also keeps one artist from playing twice in a row
+- **Repeat** (queue or one track), **likes**, queue view
+- **Liquid Glass** floating panels on macOS 26, translucent blurred window
+- **Media keys** and the system Now Playing widget
+- **Sign-in is optional** — search and playback work without an account
+- English and Russian interface (follows the system language, switchable in the app menu)
+
+## Install
+
+You need macOS 11 or newer, [Rust](https://rustup.rs) and `yt-dlp`.
+
+```sh
+brew install yt-dlp
+git clone https://github.com/aufkm/rustube-music.git
+cd rustube-music
+./build.sh install
+```
+
+`./build.sh install` builds the app and copies it to `/Applications`, where every user of the Mac can run it.
+`./build.sh` alone only builds `dist/RusTube Music.app`.
+
+The app is not notarized. If macOS refuses to open a copy you downloaded rather than built,
+right-click it and choose Open.
+
+## Using it
+
+- Type in the search field and press Enter. Double-click a track to play it.
+- Open **Library** and sign in with Google to get your playlists, likes and personal recommendations.
+- The slider icon in the bottom-left corner opens the equalizer.
+
+| Key | Action |
+|---|---|
+| ⌘P | Play / pause |
+| ⌘N / ⌘B | Next / previous |
+| ⌘S | Shuffle |
+| ⌘R | Repeat: off → queue → one track |
+| ⌘E | Equalizer |
+| ⌘L | Like |
+| ⌘[ | Back |
+| ⌘F | Search |
+
+## Full transparency: what the app does with your data
+
+It is a small codebase, so you can check every claim below in the source.
+
+**Network.** The app talks to exactly these hosts:
+
+| Host | Why | Carries your account? |
+|---|---|---|
+| `music.youtube.com` | search, home feed, library, likes | yes, if you signed in |
+| `www.youtube.com` | resolving the start of a track | no |
+| `*.googlevideo.com` | audio data | no |
+| `lh3.googleusercontent.com`, `i.ytimg.com` | cover art | no |
+| `accounts.google.com` | only in the sign-in window | you type your credentials into Google's own page |
+
+There is no telemetry, no analytics, no update checks and no server of ours.
+
+**Your session.** After you sign in, the YouTube cookies are stored in
+`~/Library/Application Support/RusTube Music/session`:
+
+- readable only by your macOS user (mode `0600`, folder `0700`);
+- not encrypted — treat it like a browser profile, and don't copy it to places you don't trust;
+- attached only to requests to `music.youtube.com` over HTTPS (see `innertube()` in `src/api.rs`);
+- never passed on a command line, never written to logs;
+- deleted by **Sign out** in the app menu.
+
+Your password never reaches the app: you enter it on Google's page inside a system web view
+whose storage lives in memory and is destroyed when the window closes.
+
+**Files.** Tracks are downloaded to a temporary folder (`$TMPDIR/rustube-music-<pid>`),
+at most ten at a time, and the folder is wiped on the next launch.
+Settings (volume, equalizer, shuffle, repeat, language) are in the standard macOS preferences
+under `dev.rustube.music`.
+
+## How it works
+
+Short version: AppKit through the raw Objective-C runtime, YouTube Music's own web API for data,
+`yt-dlp` for audio, the system `AVPlayer` for playback, and a custom audio tap for the equalizer.
+The long version is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## Troubleshooting
+
+- **Tracks don't start / "Could not get the track"** — YouTube changed something. Run `brew upgrade yt-dlp`.
+- **"yt-dlp not found"** — `brew install yt-dlp`.
+- **The library is empty or asks to sign in again** — the session expired: Sign out, then sign in.
+- **Google refuses the sign-in window** — it sometimes blocks embedded browsers. Try again later; please open an issue if it persists.
+
+## Limitations
+
+- macOS only.
+- It relies on an unofficial API and on `yt-dlp`, so it can break when YouTube changes things.
+- Not there yet: adding tracks to playlists, lyrics, history, searching for albums and artists.
+
+## Contributing
+
+Issues and pull requests are welcome. Start with [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md);
+it explains the handful of ideas the code is built on and lists the debug switches.
+The mascot crew is drawn by `tools/make_art.swift` — new crabs are welcome too.
+
+<p align="center">
+<img src="assets/mascot-1.png" width="120"><img src="assets/mascot-2.png" width="120"><img src="assets/mascot-3.png" width="120"><img src="assets/mascot-4.png" width="120"><img src="assets/mascot-5.png" width="120">
+</p>
+
+## Disclaimer
+
+Unofficial project, not affiliated with or endorsed by YouTube or Google.
+"YouTube" and "YouTube Music" are trademarks of Google LLC. The crab is an original drawing
+inspired by Ferris, the Rust community mascot. For personal use.
+
+## License
+
+[MIT](LICENSE)

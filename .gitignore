@@ -1,0 +1,5 @@
+/target
+/dist
+/webview-version
+/launcher-version
+.DS_Store

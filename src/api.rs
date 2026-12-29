@@ -1,0 +1,408 @@
+//! Неофициальный API YouTube Music (InnerTube) + получение аудиопотока через yt-dlp.
+use serde_json::{Value, json};
+use crate::objc::http;
+use std::io::Write;
+use std::process::Command;
+use std::sync::RwLock;
+
+#[derive(Clone)]
+pub struct Track {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub dur: u32, // секунды, 0 — неизвестно
+    pub thumb: String,
+}
+
+/// Строка списка на любой странице.
+#[derive(Clone)]
+pub enum Row {
+    Header(String),
+    Track(Track),
+    /// Ссылка на плейлист, альбом, исполнителя.
+    Link { id: String, title: String, sub: String, thumb: String },
+    Login,
+}
+
+const TOOLS_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
+const ORIGIN: &str = "https://music.youtube.com";
+
+// ---------- сессия ----------
+
+struct Auth {
+    cookie: String,
+    sapisid: String,
+}
+static AUTH: RwLock<Option<Auth>> = RwLock::new(None);
+
+fn support_dir(name: &str) -> std::path::PathBuf {
+    let home = std::env::var("HOME").unwrap_or_default();
+    std::path::Path::new(&home).join("Library/Application Support").join(name)
+}
+
+fn session_file() -> std::path::PathBuf {
+    let dir = support_dir("RusTube Music");
+    // Сессия от прежнего названия приложения переезжает, а не теряется.
+    let old = support_dir("YouTube Music Player");
+    if !dir.exists() && old.join("session").exists() && std::fs::rename(&old, &dir).is_err() {
+        return old.join("session");
+    }
+    dir.join("session")
+}
+
+pub fn logged_in() -> bool {
+    AUTH.read().unwrap().is_some()
+}
+
+/// Запомнить сессию после входа. Файл доступен только владельцу (0600).
+pub fn set_session(cookie: String, sapisid: String) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = session_file();
+    use std::os::unix::fs::PermissionsExt;
+    let dir = path.parent().unwrap();
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    let _ = std::fs::remove_file(&path);
+    if let Ok(mut f) = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
+        let _ = write!(f, "{sapisid}\n{cookie}");
+    }
+    *AUTH.write().unwrap() = Some(Auth { cookie, sapisid });
+}
+
+pub fn load_session() {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(dir) = session_file().parent() {
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    if let Ok(text) = std::fs::read_to_string(session_file()) {
+        if let Some((sapisid, cookie)) = text.split_once('\n') {
+            *AUTH.write().unwrap() = Some(Auth { cookie: cookie.to_string(), sapisid: sapisid.to_string() });
+        }
+    }
+}
+
+pub fn logout() {
+    let _ = std::fs::remove_file(session_file());
+    *AUTH.write().unwrap() = None;
+}
+
+unsafe extern "C" {
+    fn CC_SHA1(data: *const u8, len: u32, md: *mut u8) -> *mut u8;
+}
+
+fn sha1_hex(s: &str) -> String {
+    let mut md = [0u8; 20];
+    unsafe { CC_SHA1(s.as_ptr(), s.len() as u32, md.as_mut_ptr()) };
+    md.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+// ---------- запросы ----------
+
+/// Запрос к API YouTube Music. Данные сессии прикладываются только здесь —
+/// то есть уходят исключительно на music.youtube.com по HTTPS и никуда больше.
+fn innertube(endpoint: &str, mut body: Value) -> Option<Value> {
+    body["context"] = json!({"client": {"clientName": "WEB_REMIX", "clientVersion": "1.20251201.01.00",
+        "hl": if crate::objc::is_ru() { "ru" } else { "en" }}});
+    let mut headers = vec![("Content-Type", "application/json".to_string()), ("Origin", ORIGIN.to_string())];
+    if let Some(auth) = AUTH.read().unwrap().as_ref() {
+        let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+        let hash = sha1_hex(&format!("{ts} {} {ORIGIN}", auth.sapisid));
+        headers.push(("Cookie", auth.cookie.clone()));
+        headers.push(("Authorization", format!("SAPISIDHASH {ts}_{hash}")));
+        headers.push(("X-Goog-AuthUser", "0".to_string()));
+        headers.push(("X-Origin", ORIGIN.to_string()));
+    }
+    let url = format!("{ORIGIN}/youtubei/v1/{endpoint}?prettyPrint=false");
+    serde_json::from_slice(&http(&url, &headers, Some(body.to_string().as_bytes()))?).ok()
+}
+
+/// Скачать небольшой файл (обложку). Без данных сессии.
+pub fn fetch(url: &str) -> Option<Vec<u8>> {
+    http(url, &[], None).filter(|bytes| !bytes.is_empty())
+}
+
+const IOS_UA: &str = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+
+/// Быстрый старт: YouTube без дополнительных проверок отдаёт напрямую только первый мегабайт
+/// трека (около минуты звука), зато за доли секунды. Скачиваем его во временный файл и играем
+/// локально, пока yt-dlp готовит полный поток. Возвращает путь к файлу.
+pub fn quick_stream(id: &str) -> Option<String> {
+    let body = json!({
+        "context": {"client": {"clientName": "IOS", "clientVersion": "20.10.4", "deviceMake": "Apple",
+            "deviceModel": "iPhone16,2", "osName": "iPhone", "osVersion": "18.3.2.22D82", "hl": "en"}},
+        "videoId": id, "contentCheckOk": true, "racyCheckOk": true,
+    });
+    let headers = [("Content-Type", "application/json".to_string()), ("User-Agent", IOS_UA.to_string())];
+    let bytes = http("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", &headers, Some(body.to_string().as_bytes()))?;
+    let resp: Value = serde_json::from_slice(&bytes).ok()?;
+    let formats = resp["streamingData"]["adaptiveFormats"].as_array()?;
+    let url = formats.iter().find(|f| f["itag"] == 140)?["url"].as_str()?;
+    let head = http(url, &[("User-Agent", IOS_UA.to_string()), ("Range", "bytes=0-1048575".to_string())], None)?;
+    if head.len() < 64 * 1024 {
+        return None;
+    }
+    let path = quick_file();
+    std::fs::write(&path, head).ok()?;
+    Some(path.to_string_lossy().into_owned())
+}
+
+/// Папка со скачанными треками — своя у каждого запущенного экземпляра.
+pub fn cache_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("rustube-music-{}", std::process::id()))
+}
+
+/// При запуске: убрать папки экземпляров, которые уже не работают, и создать свою.
+pub fn clear_cache() {
+    unsafe extern "C" {
+        fn kill(pid: i32, signal: i32) -> i32;
+    }
+    if let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let Some(pid) = name.strip_prefix("rustube-music-").and_then(|p| p.parse::<i32>().ok()) else { continue };
+            // Сигнал 0 ничего не посылает, а только проверяет, жив ли процесс.
+            if pid == std::process::id() as i32 || unsafe { kill(pid, 0) } != 0 {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+    let _ = std::fs::create_dir_all(cache_dir());
+}
+
+/// Файл для начала трека: каждый новый быстрый старт удаляет предыдущие.
+fn quick_file() -> std::path::PathBuf {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = cache_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for e in entries.flatten() {
+            if e.file_name().to_string_lossy().starts_with("start-") {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    // Имя меняется, чтобы плеер не принял новый трек за закешированный старый.
+    dir.join(format!("start-{}.m4a", SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)))
+}
+
+// ---------- разбор ответов ----------
+
+/// Собирает все значения с ключом `key` на любой глубине: так разбор не ломается,
+/// когда YouTube перекладывает блоки ответа с места на место.
+fn collect<'a>(v: &'a Value, key: &str, out: &mut Vec<&'a Value>) {
+    match v {
+        Value::Object(map) => {
+            for (k, val) in map {
+                if k == key { out.push(val) } else { collect(val, key, out) }
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|i| collect(i, key, out)),
+        _ => {}
+    }
+}
+
+fn runs_text(v: &Value) -> String {
+    v["runs"].as_array().map(|r| r.iter().filter_map(|x| x["text"].as_str()).collect()).unwrap_or_default()
+}
+
+fn parse_dur(s: &str) -> Option<u32> {
+    if !s.contains(':') {
+        return None;
+    }
+    s.trim().split(':').try_fold(0u32, |acc, part| Some(acc * 60 + part.parse::<u32>().ok()?))
+}
+
+/// Обложка элемента в размере 120 px (хватает и списку, и плееру); запасной вариант — кадр видео.
+fn thumb(item: &Value, id: &str) -> String {
+    let mut found = Vec::new();
+    collect(item, "thumbnails", &mut found);
+    match found.first().and_then(|t| t.as_array()?.last()?["url"].as_str()) {
+        Some(url) => match url.rfind("=w") {
+            Some(i) => format!("{}=w120-h120-l90-rj", &url[..i]),
+            None => url.to_string(),
+        },
+        None if id.is_empty() => String::new(),
+        None => format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg"),
+    }
+}
+
+/// Строка-список: трек либо ссылка (например, исполнитель в медиатеке).
+fn list_item(r: &Value) -> Option<Row> {
+    let col = |i: usize| runs_text(&r["flexColumns"][i]["musicResponsiveListItemFlexColumnRenderer"]["text"]);
+    // Вторая колонка: «Исполнитель • Альбом • 4:09» либо просто исполнитель.
+    let info = col(1);
+    let Some(id) = r["playlistItemData"]["videoId"].as_str() else {
+        let id = r["navigationEndpoint"]["browseEndpoint"]["browseId"].as_str()?.to_string();
+        return Some(Row::Link { id, title: col(0), sub: info, thumb: thumb(r, "") });
+    };
+    let parts: Vec<&str> = info.split(" • ").collect();
+    let fixed = runs_text(&r["fixedColumns"][0]["musicResponsiveListItemFixedColumnRenderer"]["text"]);
+    let dur = parse_dur(&fixed).or_else(|| parts.iter().rev().find_map(|p| parse_dur(p))).unwrap_or(0);
+    Some(Row::Track(Track {
+        id: id.to_string(),
+        title: col(0),
+        artist: parts.first().unwrap_or(&"").to_string(),
+        dur,
+        thumb: thumb(r, id),
+    }))
+}
+
+/// Плитка: плейлист, альбом, исполнитель или отдельный трек.
+fn tile(r: &Value) -> Option<Row> {
+    let (title, sub) = (runs_text(&r["title"]), runs_text(&r["subtitle"]));
+    let nav = &r["navigationEndpoint"];
+    if let Some(id) = nav["browseEndpoint"]["browseId"].as_str() {
+        return Some(Row::Link { id: id.to_string(), title, sub, thumb: thumb(r, "") });
+    }
+    if let Some(id) = nav["watchEndpoint"]["videoId"].as_str() {
+        return Some(Row::Track(Track { id: id.to_string(), title, artist: sub, dur: 0, thumb: thumb(r, id) }));
+    }
+    let id = nav["watchPlaylistEndpoint"]["playlistId"].as_str()?;
+    Some(Row::Link { id: format!("VL{id}"), title, sub, thumb: thumb(r, "") })
+}
+
+/// Обходит ответ в порядке следования блоков и превращает его в плоский список строк.
+fn walk(v: &Value, rows: &mut Vec<Row>) {
+    match v {
+        Value::Object(map) => {
+            for (k, val) in map {
+                match k.as_str() {
+                    "musicCarouselShelfRenderer" | "musicShelfRenderer" => {
+                        let mut titles = Vec::new();
+                        collect(&val["header"], "title", &mut titles);
+                        let title = titles.first().map(|t| runs_text(t)).unwrap_or_else(|| runs_text(&val["title"]));
+                        if !title.is_empty() {
+                            rows.push(Row::Header(title));
+                        }
+                        walk(&val["contents"], rows);
+                    }
+                    "musicResponsiveListItemRenderer" => rows.extend(list_item(val)),
+                    "musicTwoRowItemRenderer" => rows.extend(tile(val)),
+                    _ => walk(val, rows),
+                }
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|i| walk(i, rows)),
+        _ => {}
+    }
+}
+
+fn continuation(v: &Value) -> Option<String> {
+    let mut found = Vec::new();
+    collect(v, "continuationCommand", &mut found);
+    if let Some(token) = found.first().and_then(|c| c["token"].as_str()) {
+        return Some(token.to_string());
+    }
+    collect(v, "nextContinuationData", &mut found);
+    found.first().and_then(|c| c["continuation"].as_str()).map(str::to_string)
+}
+
+/// Плейлисты, альбомы и «мои треки» — страницы, которые играются целиком и по порядку.
+pub fn is_collection(id: &str) -> bool {
+    id.starts_with("VL") || id.starts_with("MPREb") || id == "FEmusic_liked_videos"
+}
+
+/// Любая страница: главная, медиатека, плейлист, альбом, исполнитель.
+/// Возвращает строки и, для длинных плейлистов, метку продолжения.
+pub fn browse(id: &str) -> Option<(Vec<Row>, Option<String>)> {
+    let resp = innertube("browse", json!({"browseId": id}))?;
+    let mut rows = Vec::new();
+    walk(&resp, &mut rows);
+    let token = if is_collection(id) { continuation(&resp) } else { None };
+    Some((rows, token))
+}
+
+/// Следующая порция длинного плейлиста.
+pub fn browse_more(token: &str) -> Option<(Vec<Row>, Option<String>)> {
+    let resp = innertube("browse", json!({"continuation": token}))?;
+    let mut rows = Vec::new();
+    walk(&resp, &mut rows);
+    let token = continuation(&resp);
+    Some((rows, token))
+}
+
+/// Поиск треков.
+pub fn search(query: &str) -> Option<Vec<Row>> {
+    // params — фильтр «только композиции».
+    let resp = innertube("search", json!({"query": query, "params": "EgWKAQIIAWoMEA4QChADEAQQCRAF"}))?;
+    let mut items = Vec::new();
+    collect(&resp, "musicResponsiveListItemRenderer", &mut items);
+    Some(items.into_iter().filter_map(list_item).filter(|r| matches!(r, Row::Track(_))).collect())
+}
+
+/// «Радио» по треку: похожая музыка, как автоочередь в YouTube Music.
+pub fn radio(id: &str) -> Option<Vec<Track>> {
+    let resp = innertube(
+        "next",
+        json!({"videoId": id, "playlistId": format!("RDAMVM{id}"), "isAudioOnly": true,
+               "enablePersistentPlaylistPanel": true, "tunerSettingValue": "AUTOMIX_SETTING_NORMAL"}),
+    )?;
+    let mut items = Vec::new();
+    collect(&resp, "playlistPanelVideoRenderer", &mut items);
+    let tracks = items
+        .into_iter()
+        .filter_map(|p| {
+            let id = p["videoId"].as_str()?;
+            Some(Track {
+                id: id.to_string(),
+                title: runs_text(&p["title"]),
+                artist: p["shortBylineText"]["runs"][0]["text"].as_str().unwrap_or("").to_string(),
+                dur: parse_dur(&runs_text(&p["lengthText"])).unwrap_or(0),
+                thumb: thumb(p, id),
+            })
+        })
+        .collect();
+    Some(tracks)
+}
+
+/// Поставить или снять «Нравится».
+pub fn like(id: &str, on: bool) -> bool {
+    let endpoint = if on { "like/like" } else { "like/removelike" };
+    innertube(endpoint, json!({"target": {"videoId": id}})).is_some_and(|r| r.get("error").is_none())
+}
+
+const KEEP_TRACKS: usize = 10;
+
+/// Скачать трек целиком во временный файл (AAC/m4a) и вернуть путь к нему.
+/// Локальный файл нужен, чтобы звук можно было обрабатывать эквалайзером и мгновенно перематывать.
+pub fn download(id: &str) -> Result<String, String> {
+    let ytdlp = ["/opt/homebrew/bin/yt-dlp", "/usr/local/bin/yt-dlp"]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).exists())
+        .ok_or(crate::objc::tr("Не найден yt-dlp: brew install yt-dlp", "yt-dlp not found: brew install yt-dlp"))?;
+    let dir = cache_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join(format!("{id}.m4a"));
+    if path.exists() {
+        return Ok(path.to_string_lossy().into_owned());
+    }
+    // Держим на диске только несколько последних треков.
+    let mut tracks: Vec<_> = std::fs::read_dir(&dir)
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.ends_with(".m4a") && !name.starts_with("start-")
+        })
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    tracks.sort();
+    while tracks.len() >= KEEP_TRACKS {
+        let _ = std::fs::remove_file(tracks.remove(0).1);
+    }
+    let partial = dir.join(format!("{id}.download"));
+    let out = Command::new(ytdlp)
+        .env("PATH", TOOLS_PATH)
+        .args(["-f", "140/bestaudio[ext=m4a]/18", "--fixup", "never", "--no-part", "--no-playlist"])
+        .args(["--no-warnings", "-q", "--no-progress", "-o"])
+        .arg(&partial)
+        .arg(format!("https://music.youtube.com/watch?v={id}"))
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() && std::fs::rename(&partial, &path).is_ok() {
+        return Ok(path.to_string_lossy().into_owned());
+    }
+    let _ = std::fs::remove_file(&partial);
+    let err = String::from_utf8_lossy(&out.stderr);
+    Err(format!("{}: {}", crate::objc::tr("Не удалось получить трек", "Could not get the track"), err.lines().last().unwrap_or("?")))
+}
