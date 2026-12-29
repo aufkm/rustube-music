@@ -4,6 +4,7 @@ mod api;
 mod eq;
 mod login;
 mod objc;
+mod offline;
 
 use api::{Row, Track};
 use objc::*;
@@ -42,6 +43,14 @@ struct Ui {
     eq_panel: Id,
     eq_sliders: [Id; 10],
     cover: Id,
+    scroll: Id,
+    /// Большая страница играющего трека (показывается вместо списка).
+    np: Id,
+    np_cover: Id,
+    np_title: Id,
+    np_artist: Id,
+    np_next: Id,
+    np_save: Id,
     /// Два плеера: активный играет, запасной готовит полный поток для бесшовной подмены.
     players: [Id; 2],
     delegate: Id,
@@ -55,6 +64,8 @@ static HANDOVER_TIMER: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static SHOWN_ROWS: AtomicU64 = AtomicU64::new(u64::MAX);
 static SHOWN_COVER: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static REDRAW_PENDING: AtomicBool = AtomicBool::new(false);
+static NP_OPEN: AtomicBool = AtomicBool::new(false);
+static SHOWN_BIG_COVER: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 
 fn ui() -> &'static Ui {
     UI.get().expect("UI not ready")
@@ -92,6 +103,7 @@ struct State {
     handover: Option<f64>,   // позиция, на которой запасной плеер подменит активный
     start_at: Option<f64>,   // с какой секунды начать, когда поток будет готов
     files: HashMap<String, String>, // id -> скачанный файл трека
+    durations: HashMap<String, u32>, // id -> точная длительность скачанного трека
     quick: HashMap<String, String>, // id -> файл с началом трека
     resolving: HashSet<String>,
     failed: HashSet<String>,
@@ -102,6 +114,7 @@ struct State {
     nav_gen: u64,
     radio_gen: u64,
     autoplay: bool,
+    library_stale: bool, // офлайн-раздел изменился: перечитать медиатеку при следующем открытии
 }
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(Default::default);
 /// Блокировку держим коротко и никогда — во время вызовов AppKit (они могут вернуться в наши колбэки).
@@ -218,7 +231,8 @@ fn image_worker() {
                 }
             }
         };
-        let image = api::fetch(&url).map_or(null_mut(), |bytes| unsafe {
+        let bytes = std::fs::read(offline::cover_path(&url)).ok().or_else(|| api::fetch(&url));
+        let image = bytes.map_or(null_mut(), |bytes| unsafe {
             let pool = objc_autoreleasePoolPush();
             let data = msg![Id; cls(c"NSData"), c"dataWithBytes:length:", bytes.as_ptr() => *const u8, bytes.len() => usize];
             let image = msg![Id; msg![Id; cls(c"NSImage"), c"alloc"], c"initWithData:", data => Id];
@@ -243,6 +257,11 @@ fn image_worker() {
     }
 }
 
+/// Адрес обложки покрупнее — для страницы трека.
+fn big_thumb(thumb: &str) -> String {
+    thumb.replace("=w120-h120", "=w600-h600").replace("/mqdefault.jpg", "/hqdefault.jpg")
+}
+
 fn update_cover() {
     let thumb = st().current().map(|t| t.thumb.clone());
     let Some(thumb) = thumb else { return };
@@ -250,6 +269,23 @@ fn update_cover() {
     if !image.is_null() && SHOWN_COVER.swap(image, Relaxed) != image {
         msg![(); ui().cover, c"setImage:", image => Id];
     }
+    if NP_OPEN.load(Relaxed) {
+        // Пока крупная обложка грузится, показываем мелкую.
+        let big = image_for(&big_thumb(&thumb));
+        let shown = if big.is_null() { image } else { big };
+        if !shown.is_null() && SHOWN_BIG_COVER.swap(shown, Relaxed) != shown {
+            msg![(); ui().np_cover, c"setImage:", shown => Id];
+        }
+    }
+}
+
+/// Показать или скрыть большую страницу трека.
+fn show_now_playing(open: bool) {
+    let u = ui();
+    NP_OPEN.store(open, Relaxed);
+    msg![(); u.np, c"setHidden:", !open => bool];
+    msg![(); u.scroll, c"setHidden:", open => bool];
+    refresh_ui();
 }
 
 extern "C" fn on_redraw(_: Id, _: Sel, _: Id) {
@@ -325,7 +361,15 @@ fn resolve_async(id: String) {
             let mut s = st();
             s.resolving.remove(&id);
             match result {
-                Ok(path) => {
+                Ok((path, duration)) => {
+                    // Точная длительность от yt-dlp: без неё конец трека определялся бы по
+                    // длине файла, которую плеер для этого формата завышает (хвост тишины).
+                    if duration > 0 {
+                        for t in s.queue.iter_mut().filter(|t| t.id == id) {
+                            t.dur = duration;
+                        }
+                        s.durations.insert(id.clone(), duration);
+                    }
                     s.files.insert(id, path);
                 }
                 Err(e) => {
@@ -462,6 +506,17 @@ fn play_index(i: usize) {
             return;
         }
         let id = s.queue[i].id.clone();
+        if s.file(&id).is_none() && offline::has(&id) {
+            // Офлайн-копия: играет сразу и без сети.
+            s.files.insert(id.clone(), offline::path(&id).to_string_lossy().into_owned());
+            let duration = offline::duration(&id);
+            if duration > 0 {
+                s.durations.insert(id.clone(), duration);
+            }
+        }
+        if let Some(&duration) = s.durations.get(&id) {
+            s.queue[i].dur = duration;
+        }
         s.pos = i;
         s.started = true;
         s.playing = true;
@@ -692,19 +747,101 @@ fn seek_to(secs: f64) {
 // ---------- навигация ----------
 
 fn library_rows() -> Option<(Vec<Row>, Option<String>)> {
-    if !api::logged_in() {
-        return Some((vec![Row::Login], None));
+    // Сохранённое на диск показываем первым: оно доступно и без сети, и без входа.
+    let mut rows = Vec::new();
+    let saved = offline::links();
+    if !saved.is_empty() {
+        rows.push(Row::Header(tr("Офлайн", "Offline").into()));
+        rows.extend(saved);
     }
+    if !api::logged_in() {
+        rows.push(Row::Login);
+        return Some((rows, None));
+    }
+    let Some((playlists, _)) = api::browse("FEmusic_liked_playlists") else {
+        return if rows.is_empty() { None } else { Some((rows, None)) };
+    };
     let link = |id: &str, title: &str| Row::Link { id: id.into(), title: title.into(), sub: String::new(), thumb: String::new() };
-    let mut rows = vec![
+    rows.extend([
         Row::Header(tr("Медиатека", "Library").into()),
         link("FEmusic_liked_videos", tr("Треки", "Songs")),
         link("FEmusic_liked_albums", tr("Альбомы", "Albums")),
         link("FEmusic_library_corpus_track_artists", tr("Исполнители", "Artists")),
         Row::Header(tr("Плейлисты", "Playlists").into()),
-    ];
-    rows.extend(api::browse("FEmusic_liked_playlists")?.0.into_iter().filter(|r| matches!(r, Row::Link { .. })));
+    ]);
+    rows.extend(playlists.into_iter().filter(|r| matches!(r, Row::Link { .. })));
     Some((rows, None))
+}
+
+/// Строка-действие «сохранить для офлайна» / «удалить офлайн-копию» для плейлиста.
+fn offline_action(playlist: &str) -> Row {
+    if offline::is_saved(playlist) {
+        Row::Action {
+            id: format!("unsave:{playlist}"),
+            title: tr("✕  Удалить офлайн-копию", "✕  Remove offline copy").into(),
+            sub: tr("Файлы будут стёрты с диска", "The files will be deleted from disk").into(),
+        }
+    } else {
+        Row::Action {
+            id: format!("save:{playlist}"),
+            title: tr("↓  Сохранить для офлайна", "↓  Save for offline").into(),
+            sub: tr("Скачать все треки на этот Mac", "Download every track to this Mac").into(),
+        }
+    }
+}
+
+/// Двойной клик по строке-действию.
+fn run_action(action: &str) {
+    let Some((kind, playlist)) = action.split_once(':') else { return };
+    let playlist = playlist.to_string();
+    let title = {
+        let s = st();
+        s.rows().iter().find_map(|r| if let Row::Header(t) = r { Some(t.clone()) } else { None }).unwrap_or_default()
+    };
+    if kind == "save" {
+        let id = playlist.clone();
+        std::thread::spawn(move || {
+            offline::save(id, title, |message| {
+                st().status = message;
+                poke();
+            });
+            // Медиатеку перечитаем при следующем открытии: там появится раздел «Офлайн».
+            st().library_stale = true;
+        });
+    } else {
+        offline::remove(&playlist);
+        let mut s = st();
+        s.library_stale = true;
+        s.status = tr("Офлайн-копия удалена", "Offline copy removed").into();
+        drop(s);
+    }
+    // Меняем строку-действие на противоположную.
+    std::thread::spawn(move || {
+        // Индекс обновляется в начале сохранения; даём ему секунду.
+        for _ in 0..20 {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            let row = offline_action(&playlist);
+            let mut s = st();
+            let mut changed = false;
+            for page in s.stacks.iter_mut().flatten() {
+                for r in page.rows.iter_mut() {
+                    if let (Row::Action { id, .. }, Row::Action { id: new_id, .. }) = (&*r, &row) {
+                        if id.ends_with(&playlist) && id != new_id {
+                            *r = row.clone();
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if changed {
+                s.touch(false);
+                drop(s);
+                poke();
+                return;
+            }
+        }
+    });
+    refresh_ui();
 }
 
 fn track_ids(rows: &[Row]) -> Vec<String> {
@@ -725,6 +862,7 @@ fn open_page(tab: usize, id: String, title: String, root: bool) {
         let loaded = match id.as_str() {
             "@library" => library_rows(),
             "@search" => api::search(&title).map(|rows| (rows, None)),
+            _ if id.starts_with("@offline:") => offline::rows(&id["@offline:".len()..]).map(|rows| (rows, None)),
             _ => api::browse(&id),
         };
         let liked_page = id == "VLLM";
@@ -738,11 +876,17 @@ fn open_page(tab: usize, id: String, title: String, root: bool) {
                             let ids = track_ids(&rows);
                             s.liked.extend(ids);
                         }
+                        let offline_page = id.strip_prefix("@offline:");
+                        let collection = api::is_collection(&id) || offline_page.is_some();
                         if !root {
                             rows.insert(0, Row::Header(title));
+                            // Плейлисты и альбомы можно сохранить на диск (кроме служебного списка «Треки»).
+                            if collection && id != "FEmusic_liked_videos" {
+                                rows.insert(1, offline_action(offline_page.unwrap_or(&id)));
+                            }
                         }
                         s.page_seq += 1;
-                        let page = Page { id: s.page_seq, rows, collection: api::is_collection(&id) };
+                        let page = Page { id: s.page_seq, rows, collection };
                         more = token.map(|t| (page.id, t));
                         if root { s.stacks[tab] = vec![page] } else { s.stacks[tab].push(page) }
                         s.status.clear();
@@ -792,6 +936,9 @@ fn select_tab(tab: usize) {
         let mut s = st();
         s.tab = tab;
         s.touch(true);
+        if tab == LIBRARY && std::mem::take(&mut s.library_stale) {
+            s.stacks[LIBRARY].clear();
+        }
         tab != QUEUE && tab != SEARCH && s.stacks[tab].is_empty()
     };
     if empty { load_root(tab) } else { refresh_ui() }
@@ -864,7 +1011,20 @@ fn refresh_ui() {
         msg![(); u.table, c"setNeedsDisplay:", true => bool];
     }
     msg![(); u.tabs, c"setSelectedSegment:", tab as isize => isize];
-    msg![(); u.back, c"setEnabled:", can_back => bool];
+    let np_open = NP_OPEN.load(Relaxed);
+    msg![(); u.back, c"setEnabled:", can_back || np_open => bool];
+    if np_open {
+        let (upcoming, saved) = {
+            let s = st();
+            let upcoming = if s.started { s.queue.get(s.pos + 1).map(|t| format!("{} — {}", t.title, t.artist)) } else { None };
+            (upcoming, track.as_ref().is_some_and(|t| offline::has(&t.id)))
+        };
+        set_text(u.np_title, track.as_ref().map_or("", |t| &t.title));
+        set_text(u.np_artist, track.as_ref().map_or("", |t| &t.artist));
+        set_text(u.np_next, &upcoming.map_or(String::new(), |n| format!("{}: {n}", tr("Далее", "Up next"))));
+        msg![(); u.np_save, c"setImage:", symbol(if saved { "checkmark.circle.fill" } else { "arrow.down.circle" }) => Id];
+        tint(u.np_save, saved);
+    }
     match &track {
         Some(t) => {
             set_text(u.title, &t.title);
@@ -893,6 +1053,9 @@ fn refresh_ui() {
         let first = st().row(0);
         if let Some(Row::Track(t)) = first {
             start_radio(t);
+            if std::env::var_os("YTM_NP").is_some() {
+                show_now_playing(true);
+            }
         }
     }
 }
@@ -939,6 +1102,7 @@ extern "C" fn row_value(_: Id, _: Sel, _table: Id, column: Id, row: isize) -> Id
             (format!("{mark}{}", t.title), info, 13.0, 11.0)
         }
         Row::Link { title, sub, .. } => (format!("{title}  ›"), sub, 13.0, 11.0),
+        Row::Action { title, sub, .. } => (title, sub, 13.0, 11.0),
         Row::Login => (
             tr("Войти в аккаунт Google  ›", "Sign in with Google  ›").to_string(),
             tr("Появятся ваши плейлисты, лайки и рекомендации", "Get your playlists, likes and recommendations").to_string(),
@@ -981,10 +1145,17 @@ extern "C" fn on_focus_search(_: Id, _: Sel, _: Id) {
 }
 
 extern "C" fn on_tab(_: Id, _: Sel, sender: Id) {
+    if NP_OPEN.load(Relaxed) {
+        show_now_playing(false);
+    }
     select_tab(msg![isize; sender, c"selectedSegment"] as usize);
 }
 
 extern "C" fn on_back(_: Id, _: Sel, _: Id) {
+    if NP_OPEN.load(Relaxed) {
+        show_now_playing(false);
+        return;
+    }
     {
         let mut s = st();
         let tab = s.tab;
@@ -996,8 +1167,8 @@ extern "C" fn on_back(_: Id, _: Sel, _: Id) {
     refresh_ui();
 }
 
-extern "C" fn on_row(_: Id, _: Sel, sender: Id) {
-    let row = msg![isize; sender, c"clickedRow"];
+extern "C" fn on_row(_: Id, _: Sel, _: Id) {
+    let row = msg![isize; ui().table, c"clickedRow"];
     if row < 0 {
         return;
     }
@@ -1007,14 +1178,104 @@ extern "C" fn on_row(_: Id, _: Sel, sender: Id) {
         let collection = s.tab != QUEUE && s.stacks[s.tab].last().is_some_and(|p| p.collection);
         (s.row(row), s.tab, collection)
     };
+    let is_track = matches!(item, Some(Row::Track(_)));
     match item {
         Some(Row::Track(_)) if tab == QUEUE => play_index(row),
         Some(Row::Track(_)) if collection => play_collection(row),
         Some(Row::Track(t)) => start_radio(t),
         Some(Row::Link { id, title, .. }) => open_page(tab, id, title, false),
+        Some(Row::Action { id, .. }) => run_action(&id),
         Some(Row::Login) => login::start(ui().delegate),
         _ => {}
     }
+    if is_track {
+        show_now_playing(true); // включили трек — проваливаемся на его страницу
+    }
+}
+
+extern "C" fn on_now_playing(_: Id, _: Sel, _: Id) {
+    if st().started {
+        show_now_playing(!NP_OPEN.load(Relaxed));
+    }
+}
+
+fn report(message: String) {
+    st().status = message;
+    poke();
+}
+
+/// Сохранить для офлайна строку списка: трек — в «Скачанные треки», плейлист или альбом — целиком.
+fn save_row(row: Row) {
+    match row {
+        Row::Track(t) => {
+            report(format!("{}: {}", tr("Скачиваю", "Downloading"), t.title));
+            std::thread::spawn(move || {
+                offline::save_track(t, report);
+                st().library_stale = true;
+            });
+        }
+        Row::Link { id, title, .. } if api::is_collection(&id) => {
+            std::thread::spawn(move || {
+                offline::save(id, title, report);
+                st().library_stale = true;
+            });
+        }
+        _ => report(tr("Это нельзя сохранить для офлайна", "This cannot be saved for offline").into()),
+    }
+}
+
+/// Пункт контекстного меню: сохранить строку, по которой щёлкнули.
+extern "C" fn on_save_row(_: Id, _: Sel, _: Id) {
+    let row = msg![isize; ui().table, c"clickedRow"];
+    let item = if row >= 0 { st().row(row as usize) } else { None };
+    if let Some(item) = item {
+        save_row(item);
+    }
+}
+
+/// Меню и кнопка на странице трека: сохранить играющий трек.
+extern "C" fn on_save_current(_: Id, _: Sel, _: Id) {
+    let track = st().current().cloned();
+    match track {
+        Some(t) => save_row(Row::Track(t)),
+        None => report(tr("Сначала включите трек", "Play a track first").into()),
+    }
+}
+
+/// Меню: сохранить открытый плейлист или альбом.
+extern "C" fn on_save_page(_: Id, _: Sel, _: Id) {
+    let action = {
+        let s = st();
+        s.rows().iter().find_map(|r| match r {
+            Row::Action { id, .. } if id.starts_with("save:") => Some(id.clone()),
+            _ => None,
+        })
+    };
+    match action {
+        Some(id) => run_action(&id),
+        None => report(tr("Откройте плейлист или альбом, который ещё не сохранён", "Open a playlist or album that is not saved yet").into()),
+    }
+}
+
+/// Контекстное меню: поставить трек следующим в очереди.
+extern "C" fn on_play_next(_: Id, _: Sel, _: Id) {
+    let row = msg![isize; ui().table, c"clickedRow"];
+    let item = if row >= 0 { st().row(row as usize) } else { None };
+    let Some(Row::Track(t)) = item else { return };
+    {
+        let mut s = st();
+        if s.queue.is_empty() {
+            drop(s);
+            start_radio(t);
+            return;
+        }
+        let at = (s.pos + 1).min(s.queue.len());
+        let title = t.title.clone();
+        s.queue.insert(at, t);
+        s.touch(false);
+        s.status = format!("{}: {title}", tr("Следующим", "Up next"));
+    }
+    refresh_ui();
 }
 
 extern "C" fn on_login(_: Id, _: Sel, _: Id) {
@@ -1310,6 +1571,7 @@ fn main() {
     unsafe { objc_autoreleasePoolPush() };
     disable_http_cache();
     api::clear_cache();
+    std::thread::spawn(|| offline::sweep(true)); // убрать недокачанное с прошлого раза
     api::load_session();
     let app = msg![Id; cls(c"NSApplication"), c"sharedApplication"];
     msg![bool; app, c"setActivationPolicy:", 0 => isize];
@@ -1330,6 +1592,11 @@ fn main() {
     add(c"onTab:", on_tab as *const c_void, v);
     add(c"onBack:", on_back as *const c_void, v);
     add(c"onRow:", on_row as *const c_void, v);
+    add(c"onNowPlaying:", on_now_playing as *const c_void, v);
+    add(c"onSaveRow:", on_save_row as *const c_void, v);
+    add(c"onSaveCurrent:", on_save_current as *const c_void, v);
+    add(c"onSavePage:", on_save_page as *const c_void, v);
+    add(c"onPlayNext:", on_play_next as *const c_void, v);
     add(c"onLogin:", on_login as *const c_void, v);
     add(c"onLogout:", on_logout as *const c_void, v);
     add(c"onLike:", on_like as *const c_void, v);
@@ -1383,6 +1650,9 @@ fn main() {
         (tr("Повтор", "Repeat"), c"onRepeat:", "r"),
         (tr("Эквалайзер", "Equalizer"), c"onEqToggle:", "e"),
         (tr("Нравится", "Like"), c"onLike:", "l"),
+        (tr("Страница трека", "Now playing"), c"onNowPlaying:", "i"),
+        (tr("Скачать трек для офлайна", "Download track for offline"), c"onSaveCurrent:", "d"),
+        (tr("Скачать плейлист для офлайна", "Download playlist for offline"), c"onSavePage:", "D"),
         (tr("Назад", "Back"), c"onBack:", "["),
         (tr("Поиск", "Search"), c"onFocusSearch:", "f"),
     ]);
@@ -1449,6 +1719,19 @@ fn main() {
     msg![(); table, c"setDelegate:", delegate => Id];
     msg![(); table, c"setTarget:", delegate => Id];
     msg![(); table, c"setDoubleAction:", sel(c"onRow:") => Sel];
+    // Меню по правому клику на строке.
+    let row_menu = msg![Id; cls(c"NSMenu"), c"new"];
+    for (name, action) in [
+        (tr("Играть", "Play"), c"onRow:"),
+        (tr("Играть следующим", "Play next"), c"onPlayNext:"),
+        (tr("Скачать для офлайна", "Download for offline"), c"onSaveRow:"),
+    ] {
+        let item = msg![Id; msg![Id; cls(c"NSMenuItem"), c"alloc"], c"initWithTitle:action:keyEquivalent:",
+            ns(name) => Id, sel(action) => Sel, ns("") => Id];
+        msg![(); item, c"setTarget:", delegate => Id];
+        msg![(); row_menu, c"addItem:", item => Id];
+    }
+    msg![(); table, c"setMenu:", row_menu => Id];
     msg![(); scroll, c"setDocumentView:", table => Id];
     msg![(); table, c"sizeLastColumnToFit"];
 
@@ -1459,6 +1742,42 @@ fn main() {
         place(parent, b, frame, mask)
     };
     let pw = w - 16.0; // ширина панелей
+
+    // Большая страница трека: занимает место списка между панелями.
+    let np = msg![Id; cls(c"NSView"), c"new"];
+    let np_h = h - 114.0 - 150.0;
+    place(root, np, Rect { x: 0.0, y: 150.0, w, h: np_h }, 2 | 16);
+    msg![(); np, c"setHidden:", true => bool];
+    // Всё держится по центру и у верхнего края: поля слева, справа и снизу — плавающие.
+    let centered = 1 | 4 | 8;
+    let art = (np_h - 150.0).clamp(160.0, 300.0);
+    let np_cover = msg![Id; cls(c"NSImageView"), c"new"];
+    place(np, np_cover, Rect { x: (w - art) / 2.0, y: np_h - art - 16.0, w: art, h: art }, centered);
+    msg![(); np_cover, c"setImageScaling:", 3 => usize];
+    msg![(); np_cover, c"setWantsLayer:", true => bool];
+    let big_layer = msg![Id; np_cover, c"layer"];
+    msg![(); big_layer, c"setCornerRadius:", 14.0 => f64];
+    msg![(); big_layer, c"setMasksToBounds:", true => bool];
+    let big_font = msg![Id; cls(c"NSFont"), c"boldSystemFontOfSize:", 20.0 => f64];
+    let mid_font = msg![Id; cls(c"NSFont"), c"systemFontOfSize:", 14.0 => f64];
+    let note_font = msg![Id; cls(c"NSFont"), c"systemFontOfSize:", 11.0 => f64];
+    let line = |y: f64, height: f64, font: Id, color: &CStr| {
+        let l = label(np, Rect { x: 20.0, y, w: w - 40.0, h: height }, 2 | 8, font, color);
+        msg![(); l, c"setAlignment:", ALIGN_CENTER => usize];
+        l
+    };
+    let text_top = np_h - art - 16.0;
+    let np_title = line(text_top - 38.0, 26.0, big_font, c"labelColor");
+    let np_artist = line(text_top - 60.0, 20.0, mid_font, c"secondaryLabelColor");
+    let np_next = line(text_top - 112.0, 16.0, note_font, c"tertiaryLabelColor");
+    let np_button = |icon: &str, action: &CStr, dx: f64| {
+        let b = msg![Id; cls(c"NSButton"), c"buttonWithImage:target:action:",
+            symbol(icon) => Id, delegate => Id, sel(action) => Sel];
+        msg![(); b, c"setBordered:", false => bool];
+        place(np, b, Rect { x: w / 2.0 + dx, y: text_top - 94.0, w: 36.0, h: 30.0 }, centered)
+    };
+    let np_save = np_button("arrow.down.circle", c"onSaveCurrent:", -40.0);
+    np_button("heart", c"onLike:", 4.0);
 
     // Верхняя панель (под прозрачным заголовком окна): вкладки, «назад», поиск.
     let (_, top) = glass_panel(root, Rect { x: 8.0, y: h - 108.0, w: pw, h: 76.0 }, 2 | 8, 18.0);
@@ -1500,7 +1819,7 @@ fn main() {
     let status = label(bar, Rect { x: 76.0, y: 68.0, w: pw - 76.0 - 10.0, h: 14.0 }, 2, tiny, c"tertiaryLabelColor");
     let t_cur = label(bar, Rect { x: 10.0, y: 44.0, w: 44.0, h: 16.0 }, 0, digits, c"secondaryLabelColor");
     let t_dur = label(bar, Rect { x: pw - 54.0, y: 44.0, w: 44.0, h: 16.0 }, 1, digits, c"secondaryLabelColor");
-    msg![(); t_dur, c"setAlignment:", 1 => usize]; // по правому краю
+    msg![(); t_dur, c"setAlignment:", ALIGN_RIGHT => usize];
     set_text(t_cur, "0:00");
     set_text(t_dur, "0:00");
 
@@ -1509,6 +1828,10 @@ fn main() {
     place(bar, seek, Rect { x: 56.0, y: 42.0, w: pw - 112.0, h: 20.0 }, 2);
     msg![(); seek, c"setContinuous:", false => bool];
 
+    // Невидимая кнопка поверх обложки и названия: открывает страницу трека.
+    let open_np = msg![Id; cls(c"NSButton"), c"buttonWithTitle:target:action:", ns("") => Id, delegate => Id, sel(c"onNowPlaying:") => Sel];
+    msg![(); open_np, c"setTransparent:", true => bool];
+    place(bar, open_np, Rect { x: 6.0, y: 66.0, w: pw - 56.0, h: 62.0 }, 2);
     let like_btn = button(bar, "heart", c"onLike:", Rect { x: pw - 42.0, y: 92.0, w: 32.0, h: 32.0 }, 1);
     let control = |icon: &str, action: &CStr, dx: f64| {
         button(bar, icon, action, Rect { x: pw / 2.0 + dx, y: 5.0, w: 40.0, h: 32.0 }, 1 | 4)
@@ -1549,7 +1872,7 @@ fn main() {
         let x = 14.0 + step * band as f64 + (step - 22.0) / 2.0;
         place(eq_box, slider, Rect { x, y: 26.0, w: 22.0, h: 106.0 }, 0);
         let name = label(eq_box, Rect { x: 14.0 + step * band as f64, y: 6.0, w: step, h: 14.0 }, 0, tiny, c"secondaryLabelColor");
-        msg![(); name, c"setAlignment:", 2 => usize]; // по центру
+        msg![(); name, c"setAlignment:", ALIGN_CENTER => usize];
         set_text(name, eq::LABELS[band]);
         eq_sliders[band] = slider;
     }
@@ -1576,7 +1899,8 @@ fn main() {
 
     let _ = UI.set(Ui {
         window, search, back, tabs, table, art_column, title, artist, status, t_cur, t_dur, seek,
-        play_btn, like_btn, shuffle_btn, repeat_btn, eq_btn, eq_panel, eq_sliders, cover, players, delegate, para,
+        play_btn, like_btn, shuffle_btn, repeat_btn, eq_btn, eq_panel, eq_sliders, cover, scroll,
+        np, np_cover, np_title, np_artist, np_next, np_save, players, delegate, para,
     });
     for _ in 0..4 {
         std::thread::spawn(image_worker);
@@ -1604,7 +1928,8 @@ fn main() {
 
     // Для самопроверки: YTM_TEST="запрос" — найти и сразу включить первый трек;
     // YTM_TAB=2 — открыть при запуске указанную вкладку; YTM_OPEN=<id> — открыть страницу;
-    // YTM_LOGIN=1 — сразу показать окно входа; YTM_EQ=1 — показать панель эквалайзера.
+    // YTM_LOGIN=1 — сразу показать окно входа; YTM_EQ=1 — показать панель эквалайзера;
+    // YTM_NP=1 — открыть страницу трека, как только он заиграет.
     if let Ok(query) = std::env::var("YTM_TEST") {
         let mut s = st();
         s.autoplay = true;

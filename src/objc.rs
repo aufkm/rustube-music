@@ -186,3 +186,13 @@ pub fn is_ru() -> bool {
 pub fn tr(ru: &'static str, en: &'static str) -> &'static str {
     if is_ru() { ru } else { en }
 }
+
+// Коды выравнивания текста различаются между архитектурами.
+#[cfg(target_arch = "aarch64")]
+pub const ALIGN_CENTER: usize = 1;
+#[cfg(target_arch = "aarch64")]
+pub const ALIGN_RIGHT: usize = 2;
+#[cfg(not(target_arch = "aarch64"))]
+pub const ALIGN_CENTER: usize = 2;
+#[cfg(not(target_arch = "aarch64"))]
+pub const ALIGN_RIGHT: usize = 1;

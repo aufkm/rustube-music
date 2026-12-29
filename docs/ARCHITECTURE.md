@@ -1,6 +1,6 @@
 # Architecture
 
-RusTube Music is about 2,600 lines of Rust in five files. There is no GUI framework,
+RusTube Music is about 3,300 lines of Rust in six files. There is no GUI framework,
 no async runtime and no Objective-C bindings crate. The only dependency is `serde_json`.
 
 ```
@@ -8,6 +8,7 @@ src/
   main.rs   window, lists, playback logic, queue, shuffle, all UI callbacks
   api.rs    YouTube Music API client, session, track download
   eq.rs     10-band equalizer running inside the system audio pipeline
+  offline.rs  playlists saved to disk for offline listening
   login.rs  Google sign-in window
   objc.rs   small glue layer over the Objective-C runtime + in-process HTTP
 tools/
@@ -60,6 +61,17 @@ Only the last ten tracks are kept on disk; the folder is wiped on every launch.
 
 Playing local files instead of a network stream is what makes the equalizer possible:
 `AVPlayer` does not allow audio processing on HLS streams.
+
+One catch: for this file format `AVPlayer` reports twice the real duration, which would add
+a tail of silence after every song. The exact duration therefore comes from `yt-dlp` and the
+app ends the track by its own clock.
+
+## Offline (`offline.rs`)
+
+Saving a playlist writes its track list to `index.json` and downloads the missing files with
+three worker threads into `~/Library/Application Support/RusTube Music/offline`.
+Playback checks this folder first, so a saved track plays instantly and without a network.
+Removing a list drops it from the index and sweeps every file the index no longer references.
 
 ## Equalizer (`eq.rs`)
 

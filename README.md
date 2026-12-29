@@ -23,6 +23,8 @@ Measured on the author's Mac (Apple Silicon, macOS 26). Your numbers will differ
 - **Home, search, your library** — playlists, liked songs, albums, artists
 - **Plays like the real thing** — whole playlists and albums in order; a single track starts a radio of similar music
 - **Instant start** — a track begins playing right away and is swapped to the full file without a gap
+- **Offline** — save a playlist, an album or a single track to disk and play it with no network
+- **Now Playing page** — big cover, title and what's up next
 - **10-band equalizer** with presets, applied to the actual audio
 - **Its own shuffle** — a fair random order that also keeps one artist from playing twice in a row
 - **Repeat** (queue or one track), **likes**, queue view
@@ -52,7 +54,11 @@ right-click it and choose Open.
 
 - Type in the search field and press Enter. Double-click a track to play it.
 - Open **Library** and sign in with Google to get your playlists, likes and personal recommendations.
+- Double-clicking a track also opens its big Now Playing page; the back arrow returns to the list.
 - The slider icon in the bottom-left corner opens the equalizer.
+- **Offline:** open a playlist or album and double-click "Save for offline" at the top, or right-click
+  any track / playlist and choose "Download for offline". Saved music appears under **Library → Offline**
+  and plays without a connection. Single tracks go to "Downloaded songs".
 
 | Key | Action |
 |---|---|
@@ -62,6 +68,9 @@ right-click it and choose Open.
 | ⌘R | Repeat: off → queue → one track |
 | ⌘E | Equalizer |
 | ⌘L | Like |
+| ⌘I | Now Playing page |
+| ⌘D | Download the current track for offline |
+| ⇧⌘D | Download the open playlist or album for offline |
 | ⌘[ | Back |
 | ⌘F | Search |
 
@@ -93,8 +102,11 @@ There is no telemetry, no analytics, no update checks and no server of ours.
 Your password never reaches the app: you enter it on Google's page inside a system web view
 whose storage lives in memory and is destroyed when the window closes.
 
-**Files.** Tracks are downloaded to a temporary folder (`$TMPDIR/rustube-music-<pid>`),
-at most ten at a time, and the folder is wiped on the next launch.
+**Files.** To play a track the app downloads it to a temporary folder
+(`$TMPDIR/rustube-music-<pid>`), at most ten at a time; the folder is wiped on the next launch.
+Music you explicitly save for offline goes to
+`~/Library/Application Support/RusTube Music/offline` (audio files, covers and an `index.json`)
+and stays there until you remove the offline copy in the app. A track is roughly 1 MB per minute.
 Settings (volume, equalizer, shuffle, repeat, language) are in the standard macOS preferences
 under `dev.rustube.music`.
 
@@ -116,6 +128,7 @@ The long version is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 - macOS only.
 - It relies on an unofficial API and on `yt-dlp`, so it can break when YouTube changes things.
 - Not there yet: adding tracks to playlists, lyrics, history, searching for albums and artists.
+- Offline copies are for your own listening on this Mac; respect the rights of the artists.
 
 ## Contributing
 

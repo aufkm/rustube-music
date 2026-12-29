@@ -21,6 +21,8 @@ pub enum Row {
     Track(Track),
     /// Ссылка на плейлист, альбом, исполнителя.
     Link { id: String, title: String, sub: String, thumb: String },
+    /// Действие по двойному клику: `id` вида `save:<id плейлиста>` / `unsave:<id плейлиста>`.
+    Action { id: String, title: String, sub: String },
     Login,
 }
 
@@ -35,7 +37,7 @@ struct Auth {
 }
 static AUTH: RwLock<Option<Auth>> = RwLock::new(None);
 
-fn support_dir(name: &str) -> std::path::PathBuf {
+pub fn support_dir(name: &str) -> std::path::PathBuf {
     let home = std::env::var("HOME").unwrap_or_default();
     std::path::Path::new(&home).join("Library/Application Support").join(name)
 }
@@ -90,7 +92,7 @@ unsafe extern "C" {
     fn CC_SHA1(data: *const u8, len: u32, md: *mut u8) -> *mut u8;
 }
 
-fn sha1_hex(s: &str) -> String {
+pub fn sha1_hex(s: &str) -> String {
     let mut md = [0u8; 20];
     unsafe { CC_SHA1(s.as_ptr(), s.len() as u32, md.as_mut_ptr()) };
     md.iter().map(|b| format!("{b:02x}")).collect()
@@ -363,20 +365,46 @@ pub fn like(id: &str, on: bool) -> bool {
 
 const KEEP_TRACKS: usize = 10;
 
-/// Скачать трек целиком во временный файл (AAC/m4a) и вернуть путь к нему.
-/// Локальный файл нужен, чтобы звук можно было обрабатывать эквалайзером и мгновенно перематывать.
-pub fn download(id: &str) -> Result<String, String> {
+/// Скачать трек целиком (AAC/m4a) в указанный файл. Возвращает точную длительность в секундах
+/// (0 — неизвестна): плеер для этого формата сообщает длину вдвое больше настоящей.
+pub fn download_to(id: &str, dest: &std::path::Path) -> Result<u32, String> {
     let ytdlp = ["/opt/homebrew/bin/yt-dlp", "/usr/local/bin/yt-dlp"]
         .into_iter()
         .find(|p| std::path::Path::new(p).exists())
         .ok_or(crate::objc::tr("Не найден yt-dlp: brew install yt-dlp", "yt-dlp not found: brew install yt-dlp"))?;
+    let partial = dest.with_extension("download");
+    let out = Command::new(ytdlp)
+        .env("PATH", TOOLS_PATH)
+        .args(["-f", "140/bestaudio[ext=m4a]/18", "--fixup", "never", "--no-part", "--no-playlist"])
+        .args(["--no-warnings", "-q", "--no-progress", "--no-simulate", "--print", "%(duration)s", "-o"])
+        .arg(&partial)
+        .arg(format!("https://music.youtube.com/watch?v={id}"))
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() && std::fs::rename(&partial, dest).is_ok() {
+        let duration = String::from_utf8_lossy(&out.stdout).lines().find_map(|l| l.trim().parse::<f64>().ok());
+        return Ok(duration.map_or(0, |d| d.round() as u32));
+    }
+    let _ = std::fs::remove_file(&partial);
+    let err = String::from_utf8_lossy(&out.stderr);
+    Err(format!("{}: {}", crate::objc::tr("Не удалось получить трек", "Could not get the track"), err.lines().last().unwrap_or("?")))
+}
+
+/// Файл трека для воспроизведения: офлайн-копия, если она есть, иначе временный файл
+/// (скачивается при необходимости). Локальный файл нужен, чтобы звук можно было обрабатывать
+/// эквалайзером и мгновенно перематывать.
+pub fn download(id: &str) -> Result<(String, u32), String> {
+    let saved = crate::offline::path(id);
+    if saved.exists() {
+        return Ok((saved.to_string_lossy().into_owned(), crate::offline::duration(id)));
+    }
     let dir = cache_dir();
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join(format!("{id}.m4a"));
     if path.exists() {
-        return Ok(path.to_string_lossy().into_owned());
+        return Ok((path.to_string_lossy().into_owned(), 0));
     }
-    // Держим на диске только несколько последних треков.
+    // Держим во временной папке только несколько последних треков.
     let mut tracks: Vec<_> = std::fs::read_dir(&dir)
         .map_err(|e| e.to_string())?
         .flatten()
@@ -390,19 +418,6 @@ pub fn download(id: &str) -> Result<String, String> {
     while tracks.len() >= KEEP_TRACKS {
         let _ = std::fs::remove_file(tracks.remove(0).1);
     }
-    let partial = dir.join(format!("{id}.download"));
-    let out = Command::new(ytdlp)
-        .env("PATH", TOOLS_PATH)
-        .args(["-f", "140/bestaudio[ext=m4a]/18", "--fixup", "never", "--no-part", "--no-playlist"])
-        .args(["--no-warnings", "-q", "--no-progress", "-o"])
-        .arg(&partial)
-        .arg(format!("https://music.youtube.com/watch?v={id}"))
-        .output()
-        .map_err(|e| e.to_string())?;
-    if out.status.success() && std::fs::rename(&partial, &path).is_ok() {
-        return Ok(path.to_string_lossy().into_owned());
-    }
-    let _ = std::fs::remove_file(&partial);
-    let err = String::from_utf8_lossy(&out.stderr);
-    Err(format!("{}: {}", crate::objc::tr("Не удалось получить трек", "Could not get the track"), err.lines().last().unwrap_or("?")))
+    let duration = download_to(id, &path)?;
+    Ok((path.to_string_lossy().into_owned(), duration))
 }
