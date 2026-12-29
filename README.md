@@ -133,9 +133,25 @@ The long version is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 - **The library is empty or asks to sign in again** — the session expired: Sign out, then sign in.
 - **Google refuses the sign-in window** — it sometimes blocks embedded browsers. Try again later; please open an issue if it persists.
 
+## Android
+
+There is an Android build with the same features: home, search, library, queue, radio, the same shuffle,
+lyrics, likes, Google sign-in, a 10-band equalizer and offline downloads. It is written in Kotlin
+(Jetpack Compose + Media3) and lives in [`android/`](android/); it needs neither `yt-dlp` nor any YouTube library.
+
+- **Install:** download `RusTube-Music-<version>-android.apk` from the releases page, open it on the phone and
+  allow installation from that source. Android 8.0 or newer.
+- **Background playback:** music plays in a foreground service. If your phone still stops it, use
+  **⋮ → Don't restrict in background…** once.
+- **Audio quality:** AAC 128 kbps, 48 kbps, or Opus ~160 kbps (instead of the Premium-only 256 kbps of the Mac app).
+- **Your session** is kept in the app's private storage and is attached only to requests to `music.youtube.com`.
+- **Build it yourself:** `cd android && ./gradlew assembleRelease` (JDK 17+, Android SDK). Without a
+  `keystore.properties` file the APK is signed with the debug key.
+- Some tracks are only available to signed-in accounts on YouTube's side; the app skips them.
+
 ## Limitations
 
-- macOS only.
+- The Mac app is macOS only; the Android app is a separate build (see below).
 - It relies on an unofficial API and on `yt-dlp`, so it can break when YouTube changes things.
 - Not there yet: adding tracks to playlists, history, searching for albums and artists.
 - Offline copies are for your own listening on this Mac; respect the rights of the artists.
