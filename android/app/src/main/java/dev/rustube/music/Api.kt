@@ -165,6 +165,81 @@ fun continuation(v: Any?): String? {
     return old.firstOrNull().str("continuation")
 }
 
+// ---------- фон в цветах обложки ----------
+
+const val WASH_SIDE = 5
+
+/**
+ * Сжимает картинку (`pixels` — ARGB построчно, `width` × `height`) до `side` × `side` точек,
+ * усредняя цвет каждой клетки. Растянутые на экран, эти точки дают плавный перелив цветов
+ * обложки, в котором самой картинки уже не узнать.
+ */
+fun washColors(pixels: IntArray, width: Int, height: Int, side: Int): IntArray {
+    val out = IntArray(side * side)
+    if (width <= 0 || height <= 0 || pixels.size < width * height) return out
+    for (cy in 0 until side) for (cx in 0 until side) {
+        val (x0, y0) = cx * width / side to cy * height / side
+        val x1 = maxOf(x0 + 1, (cx + 1) * width / side).coerceAtMost(width)
+        val y1 = maxOf(y0 + 1, (cy + 1) * height / side).coerceAtMost(height)
+        var r = 0L
+        var g = 0L
+        var b = 0L
+        for (y in minOf(y0, height - 1) until y1) for (x in minOf(x0, width - 1) until x1) {
+            val p = pixels[y * width + x]
+            r += p shr 16 and 0xFF
+            g += p shr 8 and 0xFF
+            b += p and 0xFF
+        }
+        val n = maxOf(1, (y1 - minOf(y0, height - 1)) * (x1 - minOf(x0, width - 1)))
+        out[cy * side + cx] = (0xFF shl 24) or ((r / n).toInt() shl 16) or ((g / n).toInt() shl 8) or (b / n).toInt()
+    }
+    return out
+}
+
+const val WASH_SMOOTH = 40
+
+/**
+ * Растягивает сетку `side` × `side` до `out` × `out` и размывает её: при растяжении на экран
+ * нескольких точек напрямую между ними видны прямые границы-полосы, после размытия — нет.
+ */
+fun smoothWash(cells: IntArray, side: Int, out: Int): IntArray {
+    // Три канала отдельно, в числах с плавающей точкой.
+    val channels = Array(3) { c -> FloatArray(out * out) }
+    for (y in 0 until out) for (x in 0 until out) {
+        // Центры исходных клеток лежат на (i + 0.5) / side.
+        val fx = ((x + 0.5f) * side / out - 0.5f).coerceIn(0f, side - 1f)
+        val fy = ((y + 0.5f) * side / out - 0.5f).coerceIn(0f, side - 1f)
+        val (x0, y0) = fx.toInt() to fy.toInt()
+        val (x1, y1) = minOf(x0 + 1, side - 1) to minOf(y0 + 1, side - 1)
+        val (tx, ty) = fx - x0 to fy - y0
+        for (c in 0 until 3) {
+            val shift = 16 - c * 8
+            fun at(cx: Int, cy: Int) = (cells[cy * side + cx] shr shift and 0xFF).toFloat()
+            val top = at(x0, y0) * (1 - tx) + at(x1, y0) * tx
+            val bottom = at(x0, y1) * (1 - tx) + at(x1, y1) * tx
+            channels[c][y * out + x] = top * (1 - ty) + bottom * ty
+        }
+    }
+    // Три прохода усреднения по соседям почти неотличимы от гауссова размытия.
+    val radius = maxOf(1, out / side / 2)
+    val line = FloatArray(out)
+    for (channel in channels) repeat(3) {
+        for (pass in 0..1) for (i in 0 until out) {
+            for (j in 0 until out) line[j] = if (pass == 0) channel[i * out + j] else channel[j * out + i]
+            for (j in 0 until out) {
+                var sum = 0f
+                for (k in j - radius..j + radius) sum += line[k.coerceIn(0, out - 1)]
+                val v = sum / (2 * radius + 1)
+                if (pass == 0) channel[i * out + j] = v else channel[j * out + i] = v
+            }
+        }
+    }
+    return IntArray(out * out) { i ->
+        fun c(n: Int) = Math.round(channels[n][i]).coerceIn(0, 255)
+        (0xFF shl 24) or (c(0) shl 16) or (c(1) shl 8) or c(2)
+    }
+}
+
 // ---------- текст песни ----------
 
 /** Строка текста: с какой миллисекунды она звучит (у текста без таймингов — 0) и сама строка. */

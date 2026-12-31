@@ -67,6 +67,24 @@ class ApiTest {
     }
 
     @Test
+    fun washAveragesCells() {
+        // 4×2: левая половина красная, правая — синяя с одной белой точкой.
+        val red = 0xFFFF0000.toInt()
+        val blue = 0xFF0000FF.toInt()
+        val white = 0xFFFFFFFF.toInt()
+        val cells = washColors(intArrayOf(red, red, blue, white, red, red, blue, blue), 4, 2, 2)
+        assertEquals(listOf(red, 0xFF7F7FFF.toInt(), red, blue), cells.toList())
+        // Картинка меньше сетки: каждая клетка берёт ближайшую точку, ничего не падает.
+        assertEquals(List(9) { red }, washColors(intArrayOf(red), 1, 1, 3).toList())
+        assertEquals(4, washColors(IntArray(0), 0, 0, 2).size)
+        // Сглаживание: ровный цвет остаётся ровным, а резкая граница становится плавным переходом.
+        assertTrue(smoothWash(IntArray(4) { red }, 2, 8).all { it == red })
+        val row = smoothWash(intArrayOf(red, blue, red, blue), 2, 8).take(8).map { it shr 16 and 0xFF }
+        assertEquals(row.sortedDescending(), row)
+        assertTrue(row.first() > 200 && row.last() < 55 && row.zipWithNext().all { (a, b) -> a - b < 90 })
+    }
+
+    @Test
     fun readsTimedLyrics() {
         val page = JSONObject(
             """{"contents":{"x":{"timedLyricsModel":{"lyricsData":{"timedLyricsData":[

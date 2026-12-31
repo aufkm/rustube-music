@@ -3,6 +3,7 @@
 package dev.rustube.music
 
 import android.annotation.SuppressLint
+import android.graphics.Bitmap
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
@@ -12,12 +13,14 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -48,6 +51,7 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -87,8 +91,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
@@ -102,6 +104,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -113,6 +116,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -131,8 +136,12 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil3.compose.AsyncImage
+import coil3.SingletonImageLoader
 import coil3.request.ImageRequest
-import coil3.request.crossfade
+import coil3.request.allowHardware
+import coil3.toBitmap
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -148,20 +157,44 @@ private val GlassField = Color(0x38000000)
 private val GlassHigh = Color(0x2EFFFFFF)
 
 /**
- * Фон в цветах обложки: картинка загружается совсем маленькой и растягивается на весь экран,
- * так что от неё остаётся плавный перелив цветов. Сверху — затемнение, чтобы читался текст.
+ * Фон в цветах обложки: от неё остаётся несколько усреднённых цветовых пятен (см. `washColors`),
+ * которые растягиваются на весь экран плавным переливом. Сверху — затемнение, чтобы читался текст.
  */
+/** Цветовые пятна обложки трека; null, пока обложки нет или она не загрузилась. */
+@Composable
+private fun rememberWash(thumb: String): ImageBitmap? {
+    val context = LocalContext.current
+    var wash by remember { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(thumb) {
+        if (thumb.isEmpty()) {
+            wash = null
+            return@LaunchedEffect
+        }
+        // Пиксели читаются напрямую, поэтому картинка нужна в обычной памяти, а не в памяти видеочипа.
+        val request = ImageRequest.Builder(context).data(Offline.cover(thumb)).size(96).allowHardware(false).build()
+        val image = SingletonImageLoader.get(context).execute(request).image ?: return@LaunchedEffect
+        wash = withContext(Dispatchers.Default) {
+            val source = image.toBitmap().let { if (it.config == Bitmap.Config.ARGB_8888) it else it.copy(Bitmap.Config.ARGB_8888, false) }
+            val pixels = IntArray(source.width * source.height)
+            source.getPixels(pixels, 0, source.width, 0, 0, source.width, source.height)
+            val cells = washColors(pixels, source.width, source.height, WASH_SIDE)
+            Bitmap.createBitmap(smoothWash(cells, WASH_SIDE, WASH_SMOOTH), WASH_SMOOTH, WASH_SMOOTH, Bitmap.Config.ARGB_8888).asImageBitmap()
+        }
+    }
+    return wash
+}
+
 @Composable
 private fun Backdrop(shade: Float) {
     Box(Modifier.fillMaxSize().background(Background)) {
-        val thumb = S.current?.thumb.orEmpty()
-        if (thumb.isNotEmpty()) {
-            AsyncImage(
-                model = ImageRequest.Builder(LocalContext.current).data(Offline.cover(thumb)).size(12).crossfade(700).build(),
-                contentDescription = null, contentScale = ContentScale.FillBounds,
-                colorFilter = remember { ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(1.35f) }) },
-                modifier = Modifier.fillMaxSize(),
-            )
+        val saturated = remember { ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(1.35f) }) }
+        Crossfade(rememberWash(S.current?.thumb.orEmpty()), animationSpec = tween(700), label = "backdrop") { wash ->
+            if (wash != null) {
+                Image(
+                    bitmap = wash, contentDescription = null, contentScale = ContentScale.FillBounds,
+                    colorFilter = saturated, modifier = Modifier.fillMaxSize(),
+                )
+            }
         }
         Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = shade), Color.Black.copy(alpha = shade + 0.22f)))))
     }
@@ -475,6 +508,44 @@ private fun rememberProgress(): Pair<Long, Long> {
     return position to duration
 }
 
+/** Тонкий ползунок с круглой ручкой — для перемотки и громкости. Нажатие в любом месте ставит ручку туда. */
+@Composable
+private fun ThinSlider(
+    value: Float, onValueChange: (Float) -> Unit, onValueChangeFinished: () -> Unit, active: Color, modifier: Modifier, enabled: Boolean = true,
+) {
+    val change by rememberUpdatedState(onValueChange)
+    val finish by rememberUpdatedState(onValueChangeFinished)
+    Box(
+        modifier.pointerInput(enabled) {
+            if (!enabled) return@pointerInput
+            val edge = 7.dp.toPx() // ручка не выезжает за края
+            fun at(x: Float) = change(((x - edge) / (size.width - 2 * edge).coerceAtLeast(1f)).coerceIn(0f, 1f))
+            awaitEachGesture {
+                val down = awaitFirstDown()
+                down.consume()
+                at(down.position.x)
+                drag(down.id) {
+                    it.consume()
+                    at(it.position.x)
+                }
+                finish()
+            }
+        },
+    ) {
+        androidx.compose.foundation.Canvas(Modifier.fillMaxSize()) {
+            val edge = 7.dp.toPx()
+            val track = 4.dp.toPx()
+            val y = size.height / 2
+            val x = edge + value.coerceIn(0f, 1f) * (size.width - 2 * edge)
+            drawRoundRect(GlassHigh, Offset(edge, y - track / 2), Size(size.width - 2 * edge, track), CornerRadius(track / 2))
+            if (enabled) {
+                drawRoundRect(active, Offset(edge, y - track / 2), Size(x - edge, track), CornerRadius(track / 2))
+                drawCircle(Color.White, edge, Offset(x, y))
+            }
+        }
+    }
+}
+
 @Composable
 private fun SeekBar() {
     val (position, duration) = rememberProgress()
@@ -483,7 +554,7 @@ private fun SeekBar() {
     val shown = if (dragging) (dragValue * duration).toLong() else position.coerceAtMost(if (duration > 0) duration else Long.MAX_VALUE)
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text(fmtTime(shown / 1000), color = Dim, fontSize = 11.sp, modifier = Modifier.width(38.dp))
-        Slider(
+        ThinSlider(
             value = if (dragging) dragValue else if (duration > 0) (position.toFloat() / duration).coerceIn(0f, 1f) else 0f,
             onValueChange = {
                 dragging = true
@@ -493,8 +564,7 @@ private fun SeekBar() {
                 if (duration > 0) Playback.seekTo((dragValue * duration).toLong())
                 dragging = false
             },
-            enabled = S.started,
-            colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = Accent, inactiveTrackColor = GlassHigh),
+            enabled = S.started, active = Accent,
             modifier = Modifier.weight(1f).height(28.dp),
         )
         Text(if (duration > 0) fmtTime(duration / 1000) else "0:00", color = Dim, fontSize = 11.sp, textAlign = TextAlign.End, modifier = Modifier.width(38.dp))
@@ -666,11 +736,11 @@ private fun LyricsView() {
 private fun VolumeBar() {
     Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
         Icon(Icons.AutoMirrored.Rounded.VolumeDown, tr("Тише", "Quieter"), tint = Dim, modifier = Modifier.size(20.dp).clickable { Playback.setVolume(S.volume - 0.1f, save = true) })
-        Slider(
+        ThinSlider(
             value = S.volume,
             onValueChange = { Playback.setVolume(it, save = false) },
             onValueChangeFinished = { Playback.setVolume(S.volume, save = true) },
-            colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = Color.White, inactiveTrackColor = GlassHigh),
+            active = Color.White,
             modifier = Modifier.weight(1f).height(28.dp).padding(horizontal = 8.dp),
         )
         Icon(Icons.AutoMirrored.Rounded.VolumeUp, tr("Громче", "Louder"), tint = Dim, modifier = Modifier.size(20.dp).clickable { Playback.setVolume(S.volume + 0.1f, save = true) })
@@ -853,5 +923,5 @@ private fun LoginDialog() {
 }
 
 object BuildInfo {
-    const val VERSION = "0.5.0"
+    const val VERSION = "0.5.1"
 }
