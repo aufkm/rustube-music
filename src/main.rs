@@ -44,6 +44,8 @@ struct Ui {
     eq_sliders: [Id; 10],
     cover: Id,
     scroll: Id,
+    /// Фон окна в цветах обложки.
+    tint: Id,
     /// Большая страница играющего трека (показывается вместо списка).
     np: Id,
     np_cover: Id,
@@ -71,6 +73,12 @@ static REDRAW_PENDING: AtomicBool = AtomicBool::new(false);
 static NP_OPEN: AtomicBool = AtomicBool::new(false);
 static LYRICS_OPEN: AtomicBool = AtomicBool::new(false);
 static SHOWN_LYRICS: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Строки показанного текста с таймингами: секунда начала и место строки в тексте (в единицах UTF-16).
+static LYRIC_MARKS: Mutex<Vec<(f64, usize, usize)>> = Mutex::new(Vec::new());
+/// Какая строка сейчас подсвечена (`usize::MAX` — никакая).
+static LYRIC_CUR: AtomicUsize = AtomicUsize::new(usize::MAX);
+/// Когда текст последний раз прокручивали руками: пока его читают, он не убегает за песней.
+static LYRIC_TOUCHED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 
 unsafe extern "C" {
     fn arc4random() -> u32;
@@ -87,6 +95,7 @@ fn rnd_unit() -> f64 {
     unsafe { arc4random() as f64 / 4_294_967_296.0 }
 }
 static SHOWN_BIG_COVER: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static SHOWN_TINT: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 
 fn ui() -> &'static Ui {
     UI.get().expect("UI not ready")
@@ -126,7 +135,8 @@ struct State {
     queue_page: Option<u64>, // страница-плейлист, из которой набрана очередь (пока она догружается)
     heard: VecDeque<String>, // что играло недавно: при перемешивании такие треки уходят в конец
     lyrics_id: String,       // для какого трека загружен текст
-    lyrics: String,
+    lyrics: Vec<api::LyricLine>,
+    lyrics_synced: bool,
     lyrics_ver: u64,
     start_at: Option<f64>,   // с какой секунды начать, когда поток будет готов
     files: HashMap<String, String>, // id -> скачанный файл трека
@@ -289,10 +299,39 @@ fn big_thumb(thumb: &str) -> String {
     thumb.replace("=w120-h120", "=w600-h600").replace("/mqdefault.jpg", "/hqdefault.jpg")
 }
 
+/// Фон окна в цветах обложки: картинка сжимается до нескольких точек и растягивается на всё
+/// окно — выходит плавный перелив её цветов. Он полупрозрачен, так что под ним по-прежнему
+/// видно размытое содержимое за окном, а стеклянные панели преломляют уже цветной фон.
+fn update_tint(image: Id) {
+    if SHOWN_TINT.swap(image, Relaxed) == image {
+        return;
+    }
+    const SIDE: f64 = 5.0;
+    let all = Rect { x: 0.0, y: 0.0, w: SIDE, h: SIDE };
+    let small = msg![Id; msg![Id; cls(c"NSImage"), c"alloc"], c"initWithSize:", Size { w: SIDE, h: SIDE } => Size];
+    msg![(); small, c"lockFocus"];
+    msg![(); msg![Id; cls(c"NSGraphicsContext"), c"currentContext"], c"setImageInterpolation:", 3 => usize];
+    msg![(); image, c"drawInRect:fromRect:operation:fraction:",
+        all => Rect, Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } => Rect, 2 => usize, 1.0 => f64];
+    // Светлая обложка не должна съесть белый текст.
+    msg![(); msg![Id; cls(c"NSColor"), c"colorWithWhite:alpha:", 0.0 => f64, 0.15 => f64], c"set"];
+    unsafe { NSRectFillUsingOperation(all, 2) };
+    msg![(); small, c"unlockFocus"];
+    let layer = msg![Id; ui().tint, c"layer"];
+    let fade = msg![Id; cls(c"CATransition"), c"animation"];
+    msg![(); fade, c"setDuration:", 0.7 => f64];
+    msg![(); layer, c"addAnimation:forKey:", fade => Id, ns("fade") => Id];
+    msg![(); layer, c"setContents:", small => Id];
+    msg![(); small, c"release"];
+}
+
 fn update_cover() {
     let thumb = st().current().map(|t| t.thumb.clone());
     let Some(thumb) = thumb else { return };
     let image = image_for(&thumb);
+    if !image.is_null() {
+        update_tint(image);
+    }
     if !image.is_null() && SHOWN_COVER.swap(image, Relaxed) != image {
         msg![(); ui().cover, c"setImage:", image => Id];
     }
@@ -827,6 +866,12 @@ fn previous() {
     }
 }
 
+/// Предыдущий трек без оговорок (для свайпа): `previous` сначала возвращает к началу текущего.
+fn step_back() {
+    let pos = st().pos;
+    if pos == 0 { seek_to(0.0) } else { play_index(pos - 1) }
+}
+
 fn seek_to(secs: f64) {
     // С быстрой ссылки далеко не перемотать: ждём полный поток и начинаем с нужного места.
     let wait_full = {
@@ -1168,16 +1213,16 @@ fn refresh_ui() {
         tint(u.np_lyrics_btn, lyrics);
         if lyrics {
             if let Some(t) = &track {
-                load_lyrics(&t.id);
+                load_lyrics(t);
             }
-            let (text, ver) = {
+            let (lines, synced, ver) = {
                 let s = st();
-                (s.lyrics.clone(), s.lyrics_ver)
+                (s.lyrics.clone(), s.lyrics_synced, s.lyrics_ver)
             };
             if SHOWN_LYRICS.swap(ver, Relaxed) != ver {
-                msg![(); u.np_text, c"setString:", ns(&text) => Id];
-                msg![(); u.np_text, c"scrollToBeginningOfDocument:", null_mut() => Id];
+                show_lyrics(&lines, synced);
             }
+            sync_lyrics();
         }
     }
     match &track {
@@ -1307,32 +1352,168 @@ extern "C" fn on_tab(_: Id, _: Sel, sender: Id) {
 }
 
 /// Загрузить текст песни, если он ещё не загружен для этого трека.
-fn load_lyrics(id: &str) {
+fn load_lyrics(track: &Track) {
+    let note = |text: &str| vec![api::LyricLine { at: 0.0, text: text.to_string() }];
     {
         let mut s = st();
-        if s.lyrics_id == id {
+        if s.lyrics_id == track.id {
             return;
         }
-        s.lyrics_id = id.to_string();
-        s.lyrics = tr("Загрузка текста…", "Loading lyrics…").into();
+        s.lyrics_id = track.id.clone();
+        s.lyrics = note(tr("Загрузка текста…", "Loading lyrics…"));
+        s.lyrics_synced = false;
         s.lyrics_ver += 1;
     }
-    let id = id.to_string();
+    let track = track.clone();
     std::thread::spawn(move || {
-        let text = api::lyrics(&id);
+        let found = api::lyrics(&track);
         if debug() {
-            eprintln!("lyrics: {:?} chars", text.as_ref().map(|t| t.chars().count()));
+            eprintln!("lyrics: {:?}", found.as_ref().map(|l| (l.lines.len(), l.synced)));
         }
         {
             let mut s = st();
-            if s.lyrics_id != id {
+            if s.lyrics_id != track.id {
                 return;
             }
-            s.lyrics = text.unwrap_or_else(|| tr("Для этого трека текста нет", "No lyrics for this track").into());
+            match found {
+                Some(found) => {
+                    s.lyrics = found.lines;
+                    s.lyrics_synced = found.synced;
+                }
+                None => s.lyrics = note(tr("Для этого трека текста нет", "No lyrics for this track")),
+            }
             s.lyrics_ver += 1;
         }
         poke();
     });
+}
+
+fn lyric_color(current: bool) -> Id {
+    msg![Id; cls(c"NSColor"), c"colorWithWhite:alpha:", 1.0 => f64, if current { 1.0 } else { 0.38 } => f64]
+}
+
+/// Вывести текст песни. Если у строк есть время, они приглушены (яркой будет та, что звучит),
+/// по клику перематывают трек, а поля сверху и снизу позволяют любой строке встать в центр.
+fn show_lyrics(lines: &[api::LyricLine], synced: bool) {
+    let u = ui();
+    let shown: Vec<&str> = lines.iter().map(|l| if synced && l.text.is_empty() { "♪" } else { l.text.as_str() }).collect();
+    let text = shown.join("\n");
+    let attributed = msg![Id; msg![Id; cls(c"NSMutableAttributedString"), c"alloc"], c"initWithString:", ns(&text) => Id];
+    let attr = |key: &str, value: Id, loc: usize, len: usize| {
+        msg![(); attributed, c"addAttribute:value:range:", ns(key) => Id, value => Id, Range { loc, len } => Range]
+    };
+    let total = text.encode_utf16().count();
+    let para = msg![Id; cls(c"NSMutableParagraphStyle"), c"new"];
+    msg![(); para, c"setAlignment:", ALIGN_CENTER => usize];
+    msg![(); para, c"setParagraphSpacing:", if synced { 11.0 } else { 2.0 } => f64];
+    let font = if synced {
+        msg![Id; cls(c"NSFont"), c"systemFontOfSize:weight:", 16.0 => f64, 0.3 => f64]
+    } else {
+        msg![Id; cls(c"NSFont"), c"systemFontOfSize:", 15.0 => f64]
+    };
+    attr("NSParagraphStyle", para, 0, total);
+    attr("NSFont", font, 0, total);
+    attr("NSColor", lyric_color(!synced), 0, total);
+    msg![(); para, c"release"];
+    let mut marks = Vec::new();
+    if synced {
+        let mut loc = 0;
+        for (i, line) in lines.iter().enumerate() {
+            let len = shown[i].encode_utf16().count();
+            attr("NSLink", ns(&i.to_string()), loc, len);
+            marks.push((line.at, loc, len));
+            loc += len + 1;
+        }
+    }
+    msg![(); msg![Id; u.np_text, c"textStorage"], c"setAttributedString:", attributed => Id];
+    msg![(); attributed, c"release"];
+    let half = (msg![Rect; u.np_lyrics, c"frame"].h / 2.0 - 14.0).max(4.0);
+    msg![(); u.np_text, c"setTextContainerInset:", Size { w: 0.0, h: if synced { half } else { 4.0 } } => Size];
+    *LYRIC_MARKS.lock().unwrap() = marks;
+    LYRIC_CUR.store(usize::MAX, Relaxed);
+    *LYRIC_TOUCHED.lock().unwrap() = None;
+    msg![(); u.np_text, c"scrollToBeginningOfDocument:", null_mut() => Id];
+}
+
+/// Подсветить строку, которая звучит сейчас, и плавно подвести её к середине.
+fn sync_lyrics() {
+    if !(NP_OPEN.load(Relaxed) && LYRICS_OPEN.load(Relaxed)) {
+        return;
+    }
+    let marks = LYRIC_MARKS.lock().unwrap().clone();
+    let p = player();
+    if marks.is_empty() || msg![Id; p, c"currentItem"].is_null() {
+        return;
+    }
+    // Чуть раньше времени: глаз успевает перейти на строку к её началу.
+    let now = msg![CMTime; p, c"currentTime"].secs() + 0.2;
+    let index = marks.iter().rposition(|m| m.0 <= now).unwrap_or(usize::MAX);
+    let old = LYRIC_CUR.swap(index, Relaxed);
+    if old == index {
+        return;
+    }
+    if debug() {
+        eprintln!("lyric line {index} at {:.1}", now - 0.2);
+    }
+    let u = ui();
+    let storage = msg![Id; u.np_text, c"textStorage"];
+    let paint = |line: usize, current: bool| {
+        if let Some(&(_, loc, len)) = marks.get(line) {
+            msg![(); storage, c"addAttribute:value:range:", ns("NSColor") => Id, lyric_color(current) => Id, Range { loc, len } => Range];
+        }
+    };
+    msg![(); storage, c"beginEditing"];
+    paint(old, false);
+    paint(index, true);
+    msg![(); storage, c"endEditing"];
+    let touched = *LYRIC_TOUCHED.lock().unwrap();
+    if touched.is_some_and(|at| at.elapsed().as_secs_f64() < 3.0) {
+        return;
+    }
+    let clip = msg![Id; u.np_lyrics, c"contentView"];
+    let visible = msg![Rect; clip, c"bounds"];
+    let middle = match marks.get(index) {
+        Some(&(_, loc, len)) => {
+            let layout = msg![Id; u.np_text, c"layoutManager"];
+            let glyphs = msg![Range; layout, c"glyphRangeForCharacterRange:actualCharacterRange:",
+                Range { loc, len } => Range, null_mut() => *mut Range];
+            let line = msg![Rect; layout, c"boundingRectForGlyphRange:inTextContainer:",
+                glyphs => Range, msg![Id; u.np_text, c"textContainer"] => Id];
+            line.y + line.h / 2.0 + msg![Point; u.np_text, c"textContainerOrigin"].y
+        }
+        None => 0.0, // до первой строки — начало текста
+    };
+    let limit = (msg![Rect; u.np_text, c"frame"].h - visible.h).max(0.0);
+    let y = (middle - visible.h / 2.0).clamp(0.0, limit);
+    if (y - visible.y).abs() < 1.0 {
+        return;
+    }
+    let animation = cls(c"NSAnimationContext");
+    msg![(); animation, c"beginGrouping"];
+    msg![(); msg![Id; animation, c"currentContext"], c"setDuration:", if old == usize::MAX { 0.0 } else { 0.35 } => f64];
+    msg![(); msg![Id; clip, c"animator"], c"setBoundsOrigin:", Point { x: visible.x, y } => Point];
+    msg![(); animation, c"endGrouping"];
+}
+
+extern "C" fn on_lyrics_tick(_: Id, _: Sel, _: Id) {
+    sync_lyrics();
+}
+
+/// Текст прокрутили руками — какое-то время не возвращаем его к текущей строке.
+extern "C" fn on_lyrics_scroll(_: Id, _: Sel, _: Id) {
+    *LYRIC_TOUCHED.lock().unwrap() = Some(std::time::Instant::now());
+}
+
+/// Клик по строке текста с таймингами: перемотать на неё.
+extern "C" fn on_lyric_click(_: Id, _: Sel, _view: Id, link: Id, _at: usize) -> bool {
+    let line = from_ns(msg![Id; link, c"description"]).parse::<usize>().ok();
+    let at = line.and_then(|i| LYRIC_MARKS.lock().unwrap().get(i).map(|m| m.0));
+    if let Some(at) = at {
+        *LYRIC_TOUCHED.lock().unwrap() = None;
+        seek_to(at);
+        sync_lyrics();
+    }
+    true
 }
 
 extern "C" fn on_lyrics(_: Id, _: Sel, _: Id) {
@@ -1574,6 +1755,22 @@ extern "C" fn on_language(_: Id, _: Sel, _: Id) {
     refresh_ui();
 }
 
+/// Клик мимо открытой панели эквалайзера закрывает её (клик по её кнопке — дело самой кнопки).
+fn close_eq_on_click_outside(event: Id) {
+    let Some(u) = UI.get() else { return };
+    if msg![bool; u.eq_panel, c"isHidden"] {
+        return;
+    }
+    let at = msg![Point; event, c"locationInWindow"];
+    let inside = |view: Id| {
+        let r = msg![Rect; view, c"convertRect:toView:", msg![Rect; view, c"bounds"] => Rect, null_mut() => Id];
+        at.x >= r.x && at.x <= r.x + r.w && at.y >= r.y && at.y <= r.y + r.h
+    };
+    if !inside(u.eq_panel) && !inside(u.eq_btn) {
+        msg![(); u.eq_panel, c"setHidden:", true => bool];
+    }
+}
+
 extern "C" fn on_eq_toggle(_: Id, _: Sel, _: Id) {
     let panel = ui().eq_panel;
     msg![(); panel, c"setHidden:", !msg![bool; panel, c"isHidden"] => bool];
@@ -1774,6 +1971,89 @@ extern "C" fn window_key_down(this: Id, cmd: Sel, event: Id) {
         }
         return;
     }
+    // Esc закрывает то, что открыто поверх списка: эквалайзер, затем страницу трека.
+    const ESCAPE: u16 = 53;
+    if plain && msg![u16; event, c"keyCode"] == ESCAPE {
+        let panel = ui().eq_panel;
+        if !msg![bool; panel, c"isHidden"] {
+            msg![(); panel, c"setHidden:", true => bool];
+            return;
+        }
+        if NP_OPEN.load(Relaxed) {
+            show_now_playing(false);
+            return;
+        }
+    }
+    let default: extern "C" fn(Id, Sel, Id) =
+        unsafe { std::mem::transmute(class_getMethodImplementation(cls(c"NSWindow"), cmd)) };
+    default(this, cmd, event);
+}
+
+/// Свайп двумя пальцами по трекпаду: накопленный сдвиг и что про жест уже решено.
+#[derive(Default)]
+struct Swipe {
+    dx: f64,
+    dy: f64,
+    in_zone: bool,           // жест начат над страницей трека или нижней панелью
+    horizontal: Option<bool>, // None — направление ещё не ясно
+    fired: bool,
+}
+static SWIPE: Mutex<Swipe> = Mutex::new(Swipe { dx: 0.0, dy: 0.0, in_zone: false, horizontal: None, fired: false });
+
+/// Горизонтальный свайп двумя пальцами по странице трека или нижней панели листает треки:
+/// влево — следующий, вправо — предыдущий. Возвращает true, если событие забрано
+/// (иначе тот же жест заодно двигал бы ползунки под курсором).
+fn track_swipe(event: Id) -> bool {
+    let Some(u) = UI.get() else { return false };
+    let (phase, momentum) = (msg![usize; event, c"phase"], msg![usize; event, c"momentumPhase"]);
+    let mut swipe = SWIPE.lock().unwrap();
+    if momentum != 0 {
+        return swipe.horizontal == Some(true); // инерция после нашего свайпа
+    }
+    match phase {
+        1 | 32 => {
+            let at = msg![Point; event, c"locationInWindow"];
+            let page = msg![Rect; u.np, c"frame"];
+            let over_page = NP_OPEN.load(Relaxed) && at.y >= page.y && at.y <= page.y + page.h;
+            *swipe = Swipe { in_zone: at.y < 146.0 || over_page, ..Default::default() };
+            false
+        }
+        4 if swipe.in_zone => {
+            swipe.dx += msg![f64; event, c"scrollingDeltaX"];
+            swipe.dy += msg![f64; event, c"scrollingDeltaY"];
+            if swipe.horizontal.is_none() && swipe.dx.abs() + swipe.dy.abs() > 8.0 {
+                swipe.horizontal = Some(swipe.dx.abs() > swipe.dy.abs() * 1.5);
+            }
+            if swipe.horizontal != Some(true) {
+                return false;
+            }
+            if !swipe.fired && swipe.dx.abs() > 50.0 {
+                swipe.fired = true;
+                // При «естественной» прокрутке сдвиг совпадает с движением пальцев.
+                let natural = msg![bool; event, c"isDirectionInvertedFromDevice"];
+                let fingers_left = (swipe.dx < 0.0) == natural;
+                drop(swipe);
+                if st().started {
+                    if fingers_left { advance(false) } else { step_back() }
+                }
+            }
+            true
+        }
+        8 | 16 => swipe.horizontal == Some(true),
+        _ => false,
+    }
+}
+
+extern "C" fn window_send_event(this: Id, cmd: Sel, event: Id) {
+    const LEFT_MOUSE_DOWN: usize = 1;
+    const SCROLL_WHEEL: usize = 22;
+    let kind = msg![usize; event, c"type"];
+    if kind == SCROLL_WHEEL && track_swipe(event) {
+        return;
+    }
+    if kind == LEFT_MOUSE_DOWN {
+        close_eq_on_click_outside(event);
+    }
     let default: extern "C" fn(Id, Sel, Id) =
         unsafe { std::mem::transmute(class_getMethodImplementation(cls(c"NSWindow"), cmd)) };
     default(this, cmd, event);
@@ -1893,6 +2173,9 @@ fn main() {
     add(c"onLanguage:", on_language as *const c_void, v);
     add(c"onQuality:", on_quality as *const c_void, v);
     add(c"onLyrics:", on_lyrics as *const c_void, v);
+    add(c"onLyricsTick:", on_lyrics_tick as *const c_void, v);
+    add(c"onLyricsScroll:", on_lyrics_scroll as *const c_void, v);
+    add(c"textView:clickedOnLink:atIndex:", on_lyric_click as *const c_void, c"B@:@@Q");
     add(c"onEq:", on_eq as *const c_void, v);
     add(c"onEqPreset:", on_eq_preset as *const c_void, v);
     add(c"onPlayPause:", on_play_pause as *const c_void, v);
@@ -1957,6 +2240,7 @@ fn main() {
     let frame = Rect { x: 0.0, y: 0.0, w: 420.0, h: 680.0 };
     let window_class = unsafe { objc_allocateClassPair(cls(c"NSWindow"), c"RTMWindow".as_ptr(), 0) };
     add_method(window_class, c"keyDown:", window_key_down as *const c_void, c"v@:@");
+    add_method(window_class, c"sendEvent:", window_send_event as *const c_void, c"v@:@");
     unsafe { objc_registerClassPair(window_class) };
     let window = msg![Id; msg![Id; window_class, c"alloc"], c"initWithContentRect:styleMask:backing:defer:",
         frame => Rect, 15 | (1 << 15) => usize, 2 => usize, false => bool];
@@ -1981,6 +2265,10 @@ fn main() {
 
     // Список занимает всё окно, а панели управления из стекла плавают поверх него:
     // строки прокручиваются под ними и преломляются.
+    let backdrop = msg![Id; cls(c"NSView"), c"new"];
+    place(root, backdrop, Rect { x: 0.0, y: 0.0, w, h }, 2 | 16);
+    msg![(); backdrop, c"setWantsLayer:", true => bool];
+    msg![(); backdrop, c"setAlphaValue:", 0.6 => f64];
     let clear = msg![Id; cls(c"NSColor"), c"clearColor"];
     let scroll = msg![Id; cls(c"NSScrollView"), c"new"];
     place(root, scroll, Rect { x: 0.0, y: 0.0, w, h }, 2 | 16);
@@ -2086,6 +2374,9 @@ fn main() {
     msg![(); np_text, c"setFont:", msg![Id; cls(c"NSFont"), c"systemFontOfSize:", 15.0 => f64] => Id];
     msg![(); np_text, c"setTextColor:", msg![Id; cls(c"NSColor"), c"labelColor"] => Id];
     msg![(); np_text, c"setAlignment:", ALIGN_CENTER => usize];
+    // Строки текста с таймингами — ссылки (клик перематывает), но выглядят как обычный текст.
+    msg![(); np_text, c"setLinkTextAttributes:", msg![Id; cls(c"NSDictionary"), c"dictionary"] => Id];
+    msg![(); np_text, c"setDelegate:", delegate => Id];
 
     // Верхняя панель (под прозрачным заголовком окна): вкладки, «назад», поиск.
     let (_, top) = glass_panel(root, Rect { x: 8.0, y: h - 108.0, w: pw, h: 76.0 }, 2 | 8, 18.0);
@@ -2177,6 +2468,7 @@ fn main() {
     msg![(); presets, c"setTarget:", delegate => Id];
     msg![(); presets, c"setAction:", sel(c"onEqPreset:") => Sel];
     msg![(); eq_box, c"addSubview:", presets => Id];
+    button(eq_box, "xmark", c"onEqToggle:", Rect { x: pw - 38.0, y: 138.0, w: 28.0, h: 26.0 }, 1);
     let step = (pw - 28.0) / 10.0;
     let mut eq_sliders = [null_mut(); 10];
     for band in 0..10 {
@@ -2235,7 +2527,7 @@ fn main() {
 
     let _ = UI.set(Ui {
         window, search, back, tabs, table, art_column, title, artist, status, t_cur, t_dur, seek,
-        play_btn, like_btn, shuffle_btn, repeat_btn, eq_btn, eq_panel, eq_sliders, cover, scroll,
+        play_btn, like_btn, shuffle_btn, repeat_btn, eq_btn, eq_panel, eq_sliders, cover, scroll, tint: backdrop,
         np, np_cover, np_title, np_artist, np_next, np_save, np_like, np_lyrics, np_text, np_lyrics_btn, players, delegate, para,
     });
     for _ in 0..4 {
@@ -2244,7 +2536,12 @@ fn main() {
 
     msg![Id; cls(c"NSTimer"), c"scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:",
         0.5 => f64, delegate => Id, sel(c"onTick:") => Sel, null_mut() => Id, true => bool];
+    // Текст песни идёт за музыкой: строка меняется чаще, чем тикает основной таймер.
+    msg![Id; cls(c"NSTimer"), c"scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:",
+        0.1 => f64, delegate => Id, sel(c"onLyricsTick:") => Sel, null_mut() => Id, true => bool];
     let notifications = msg![Id; cls(c"NSNotificationCenter"), c"defaultCenter"];
+    msg![(); notifications, c"addObserver:selector:name:object:",
+        delegate => Id, sel(c"onLyricsScroll:") => Sel, unsafe { NSScrollViewDidLiveScrollNotification } => Id, np_lyrics => Id];
     msg![(); notifications, c"addObserver:selector:name:object:",
         delegate => Id, sel(c"onEnded:") => Sel, unsafe { AVPlayerItemDidPlayToEndTimeNotification } => Id, null_mut() => Id];
 

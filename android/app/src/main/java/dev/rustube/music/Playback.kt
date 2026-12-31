@@ -303,6 +303,7 @@ object Playback : Player.Listener {
             .build()
             .also {
                 it.addListener(this)
+                it.volume = gain(S.volume)
                 it.repeatMode = if (S.repeat == 2) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
             }
     }
@@ -499,6 +500,28 @@ object Playback : Player.Listener {
     fun previous() {
         val p = player()
         if (p.currentPosition > 3000 || S.pos == 0) p.seekTo(0L) else p.seekToPreviousMediaItem()
+    }
+
+    /** Предыдущий трек без оговорок (для свайпа): `previous` сначала возвращает к началу текущего. */
+    fun stepBack() {
+        val p = player()
+        if (S.pos == 0) {
+            p.seekTo(0L)
+            return
+        }
+        p.seekToPreviousMediaItem()
+        if (p.playbackState == Player.STATE_IDLE) p.prepare()
+        p.play()
+    }
+
+    /** Ползунок громкости идёт по квадрату: так его ход на слух равномерный. */
+    private fun gain(volume: Float) = volume * volume
+
+    /** Громкость самого плеера (0–1); громкость телефона не меняется. `save` — запомнить на будущее. */
+    fun setVolume(volume: Float, save: Boolean) {
+        S.volume = volume.coerceIn(0f, 1f)
+        exo?.volume = gain(S.volume)
+        if (save) Prefs.put("volume", Math.round(S.volume * 100))
     }
 
     fun toggle() {

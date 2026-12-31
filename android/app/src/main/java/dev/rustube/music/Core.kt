@@ -7,6 +7,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -98,6 +99,7 @@ object S {
     var pos by mutableIntStateOf(0)
     var started by mutableStateOf(false) // queue[pos] выбран для воспроизведения
     var playing by mutableStateOf(false)
+    var volume by mutableFloatStateOf(1f) // собственная громкость плеера, отдельно от громкости телефона
     var loading by mutableStateOf(false)
     var shuffle by mutableStateOf(false)
     var repeat by mutableIntStateOf(0) // 0 — нет, 1 — вся очередь, 2 — один трек
@@ -109,7 +111,8 @@ object S {
 
     var nowPlaying by mutableStateOf(false)
     var lyricsOpen by mutableStateOf(false)
-    var lyrics by mutableStateOf<String?>(null)
+    var lyrics by mutableStateOf<Lyrics?>(null)
+    var lyricsNote by mutableStateOf("") // что показать, пока текста нет: «ищу» или «не нашлось»
     var lyricsFor: String? = null
     var eqOpen by mutableStateOf(false)
     var loginOpen by mutableStateOf(false)
@@ -133,6 +136,7 @@ class App : Application() {
         S.quality = Prefs.int("quality", Api.QUALITY_NORMAL)
         Api.quality = S.quality
         S.shuffle = Prefs.int("shuffle", 0) == 1
+        S.volume = Prefs.int("volume", 100).coerceIn(0, 100) / 100f
         S.repeat = Prefs.int("repeat", 0)
         Eq.load()
         Session.load()
@@ -362,9 +366,15 @@ object Nav {
         if (S.lyricsFor == track.id) return
         S.lyricsFor = track.id
         S.lyrics = null
+        S.lyricsNote = tr("Ищу текст…", "Looking for lyrics…")
         bg {
-            val text = Api.lyrics(track.id) ?: tr("Для этого трека текста нет", "No lyrics for this song")
-            ui { if (S.lyricsFor == track.id) S.lyrics = text }
+            val found = Api.lyrics(track)
+            ui {
+                if (S.lyricsFor == track.id) {
+                    S.lyrics = found
+                    S.lyricsNote = if (found == null) tr("Для этого трека текста нет", "No lyrics for this song") else ""
+                }
+            }
         }
     }
 }

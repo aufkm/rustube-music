@@ -111,8 +111,32 @@ The mode is opt-in (Playback menu); be aware that Google may limit accounts that
 
 ## Lyrics
 
-`next` returns a lyrics tab id (`MPLY…`); `browse` on it returns the text. Loaded on demand, once
-per track.
+`next` returns a lyrics tab id (`MPLY…`). Loaded on demand, once per track, in this order:
+
+1. `browse` on that id as the `ANDROID_MUSIC` client (no session attached): the mobile app is the only
+   client that gets a start time for every line. Official audio tracks usually have them, music videos
+   do not.
+2. Otherwise [LRCLIB](https://lrclib.net), an open lyrics database, is searched by title and artist, and
+   a record is accepted only if its duration is within two seconds of the track — a video and the album
+   cut have different timings. Only the title and the artist are sent there, never the session.
+3. Otherwise the plain text: from the mobile response, from `browse` as the website, or from LRCLIB.
+
+With timings the text view is driven by a 0.1 s timer: the current line is recoloured in the text
+storage and the clip view is animated so that the line sits in the middle. Every line is a link whose
+value is its index, so a click seeks to it. After a manual scroll the view stays put for three seconds.
+
+## Swipe
+
+`RTMWindow` overrides `sendEvent:` and watches trackpad scroll events that begin over the Now Playing page
+or the bottom panel. Once a gesture is clearly horizontal it is taken away from the views under the
+cursor, and 50 points of travel skip one track — left for next, right for previous, following the
+fingers whichever scroll direction is set in System Settings.
+
+## Cover-coloured background
+
+The current cover is drawn into a 5-point image and stretched over the whole window as the contents of
+a half-transparent layer under everything else. Scaling so few pixels up gives a smooth wash of the
+cover's colours with no blur filter, and the blurred desktop still shows through it.
 
 ## Sign-in (`login.rs`)
 

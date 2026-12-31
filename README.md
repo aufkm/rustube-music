@@ -30,7 +30,11 @@ Measured on the author's Mac (Apple Silicon, macOS 26). Your numbers will differ
 - **Instant start** — a track begins playing right away and is swapped to the full file without a gap
 - **Offline** — save a playlist, an album or a single track to disk and play it with no network
 - **Now Playing page** — big cover, title and what's up next
-- **Lyrics** — shown in place of the cover on the Now Playing page
+- **Lyrics in time with the music** — shown in place of the cover on the Now Playing page: the line being
+  sung is highlighted and kept in the middle, and clicking a line jumps to it. Songs without timings
+  get the plain text
+- **Swipe to skip** — a two-finger swipe left or right over the Now Playing page or the bottom panel
+  goes to the next or previous track
 - **Audio quality switch** — 128 kbps AAC, 256 kbps AAC (YouTube Music Premium, signed in),
   or 48 kbps to save data
 - **10-band equalizer** with presets, applied to the actual audio
@@ -38,6 +42,7 @@ Measured on the author's Mac (Apple Silicon, macOS 26). Your numbers will differ
   and pushes what you heard recently to the back
 - **Repeat** (queue or one track), **likes**, queue view
 - **Liquid Glass** floating panels on macOS 26, translucent blurred window
+- **The cover colours the whole window** — a soft wash of the artwork's colours sits behind the glass
 - **Media keys** and the system Now Playing widget
 - **Sign-in is optional** — search and playback work without an account
 - English and Russian interface (follows the system language, switchable in the app menu)
@@ -64,7 +69,7 @@ right-click it and choose Open.
 - Type in the search field and press Enter. Double-click a track to play it.
 - Open **Library** and sign in with Google to get your playlists, likes and personal recommendations.
 - Double-clicking a track also opens its big Now Playing page; the back arrow returns to the list.
-- The slider icon in the bottom-left corner opens the equalizer.
+- The slider icon in the bottom-left corner opens the equalizer; a click anywhere outside it, its ✕ or Esc closes it.
 - **Offline:** open a playlist or album and double-click "Save for offline" at the top, or right-click
   any track / playlist and choose "Download for offline". Saved music appears under **Library → Offline**
   and plays without a connection. Single tracks go to "Downloaded songs".
@@ -143,6 +148,10 @@ lyrics, likes, Google sign-in, a 10-band equalizer and offline downloads. It is 
   allow installation from that source. Android 8.0 or newer.
 - **Background playback:** music plays in a foreground service. If your phone still stops it, use
   **⋮ → Don't restrict in background…** once.
+- **Lyrics** follow the music as on the Mac; tap a line to jump to it.
+- **Swipe** the cover or the mini player left or right for the next or previous track.
+- **The cover colours the screen:** its colours wash over the background behind translucent panels.
+- **Its own volume slider** on the Now Playing screen: turn the music down without touching the phone's volume.
 - **Audio quality:** AAC 128 kbps, 48 kbps, or Opus ~160 kbps (instead of the Premium-only 256 kbps of the Mac app).
 - **Your session** is kept in the app's private storage and is attached only to requests to `music.youtube.com`.
 - **Build it yourself:** `cd android && ./gradlew assembleRelease` (JDK 17+, Android SDK). Without a

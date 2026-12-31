@@ -165,6 +165,71 @@ fun continuation(v: Any?): String? {
     return old.firstOrNull().str("continuation")
 }
 
+// ---------- текст песни ----------
+
+/** Строка текста: с какой миллисекунды она звучит (у текста без таймингов — 0) и сама строка. */
+data class LyricLine(val at: Long, val text: String)
+
+/** `synced` — у строк есть время: текст подсвечивается и прокручивается вслед за песней. */
+class Lyrics(val lines: List<LyricLine>, val synced: Boolean)
+
+fun plainLines(text: String): List<LyricLine> = if (text.isBlank()) emptyList() else text.trim().lines().map { LyricLine(0, it.trim()) }
+
+/** Строки из ответа мобильного клиента; с таймингами — только если время есть у каждой. */
+fun timedLines(page: Any?): Lyrics? {
+    val found = ArrayList<Any>()
+    collect(page, "timedLyricsData", found)
+    val data = found.firstOrNull() as? JSONArray ?: return null
+    var synced = true
+    val lines = (0 until data.length()).mapNotNull { i ->
+        val line = data.opt(i)
+        val text = line.str("lyricLine")?.trim() ?: return@mapNotNull null
+        val ms = line.at("cueRange", "startTimeMilliseconds")?.toString()?.toDoubleOrNull()
+        if (ms == null) synced = false
+        LyricLine(ms?.toLong() ?: 0, text)
+    }
+    return if (lines.isEmpty()) null else Lyrics(lines, synced)
+}
+
+private val LRC_TIME = Regex("""^\[(\d+):(\d+(?:\.\d+)?)]\s*""")
+
+/** Текст в формате LRC: `[01:02.50] строка`. Пустая строка — проигрыш. */
+fun parseLrc(text: String): List<LyricLine> {
+    val lines = ArrayList<LyricLine>()
+    for (raw in text.lines()) {
+        var rest = raw.trim()
+        val times = ArrayList<Long>()
+        while (true) {
+            // Служебные метки вроде [ar:Исполнитель] под образец времени не подходят.
+            val tag = LRC_TIME.find(rest) ?: break
+            times.add(tag.groupValues[1].toLong() * 60_000 + Math.round(tag.groupValues[2].toDouble() * 1000))
+            rest = rest.substring(tag.value.length)
+        }
+        for (at in times) lines.add(LyricLine(at, rest.trim().ifEmpty { "♪" }))
+    }
+    return lines.sortedBy { it.at }
+}
+
+private val BRACKETS = Regex("""\([^)]*\)|\[[^\]]*]""")
+private val TITLE_NOISE = listOf("official", "video", "audio", "lyric", "visualizer", "remaster", "клип", "видео", "текст")
+
+/** Название без пометок вроде «(Official Video)» — в базах текстов их нет. */
+fun cleanTitle(title: String): String =
+    BRACKETS.replace(title) { m -> if (TITLE_NOISE.any { m.value.lowercase().contains(it) }) "" else m.value }
+        .split(Regex("\\s+")).filter { it.isNotEmpty() }.joinToString(" ")
+
+/**
+ * Из найденных в LRCLIB записей — текст той, что совпадает с треком по длительности:
+ * с таймингами (первое значение) либо, если таких нет, обычный (второе).
+ */
+fun pickLrclib(found: JSONArray, dur: Int): Pair<List<LyricLine>?, List<LyricLine>?> {
+    val fits = (0 until found.length()).mapNotNull { found.opt(it) as? JSONObject }
+        .filter { Math.abs(it.optDouble("duration", 0.0) - dur) <= 2.0 }
+    fun text(key: String, parse: (String) -> List<LyricLine>) =
+        fits.mapNotNull { it.str(key) }.map(parse).firstOrNull { it.isNotEmpty() }
+    return text("syncedLyrics", ::parseLrc) to text("plainLyrics", ::plainLines)
+}
+
 /** Плейлисты, альбомы и «мои треки» — страницы, которые играются целиком и по порядку. */
 fun isCollection(id: String) = id.startsWith("VL") || id.startsWith("MPREb") || id == "FEmusic_liked_videos"
 
@@ -271,16 +336,79 @@ object Api {
         }
     }
 
-    /** Текст песни (если YouTube Music его знает). */
-    fun lyrics(id: String): String? {
+    private fun get(url: String, headers: Map<String, String>): String? = try {
+        val request = Request.Builder().url(url)
+        headers.forEach { (k, v) -> request.header(k, v) }
+        http.newCall(request.build()).execute().use { r -> if (r.isSuccessful) r.body.string() else null }
+    } catch (_: Exception) {
+        null
+    }
+
+    private const val MUSIC_APP_UA = "com.google.android.apps.youtube.music/7.21.50 (Linux; U; Android 14) gzip"
+
+    /**
+     * Текст песни. Построчные тайминги YouTube отдаёт только мобильному приложению и не для всех
+     * треков; если их нет, тайминги ищутся в открытой базе LRCLIB (по названию, исполнителю и
+     * длительности — туда уходят только они, без данных сессии). Иначе — текст без таймингов.
+     */
+    fun lyrics(track: Track): Lyrics? {
+        var plain: List<LyricLine>? = null
+        val page = lyricsPage(track.id)
+        if (page != null) {
+            val mobile = mobileLyrics(page)?.let { timedLines(it) }
+            if (mobile != null && mobile.synced) return mobile
+            plain = mobile?.lines ?: webLyrics(page)
+        }
+        val (synced, other) = lrclib(track.title, track.artist, track.dur)
+        if (synced != null) return Lyrics(synced, true)
+        return (plain ?: other)?.let { Lyrics(it, false) }
+    }
+
+    /** Адрес страницы с текстом (`MPLY…`) для трека. */
+    private fun lyricsPage(id: String): String? {
         val resp = innertube("next", JSONObject().put("videoId", id)) ?: return null
         val ids = ArrayList<Any>()
         collect(resp, "browseId", ids)
-        val page = ids.filterIsInstance<String>().firstOrNull { it.startsWith("MPLY") } ?: return null
+        return ids.filterIsInstance<String>().firstOrNull { it.startsWith("MPLY") }
+    }
+
+    /** Страница текста глазами мобильного приложения: в ней есть время каждой строки. Без данных сессии. */
+    private fun mobileLyrics(page: String): JSONObject? {
+        val client = JSONObject().put("clientName", "ANDROID_MUSIC").put("clientVersion", "7.21.50").put("hl", "en")
+        val body = JSONObject().put("context", JSONObject().put("client", client)).put("browseId", page)
+        return post("$ORIGIN/youtubei/v1/browse?prettyPrint=false", body, mapOf("User-Agent" to MUSIC_APP_UA))
+    }
+
+    /** Текст без таймингов — как его показывает сайт. */
+    private fun webLyrics(page: String): List<LyricLine>? {
         val body = innertube("browse", JSONObject().put("browseId", page)) ?: return null
         val shelves = ArrayList<Any>()
         collect(body, "musicDescriptionShelfRenderer", shelves)
-        return runsText(shelves.firstOrNull().at("description")).takeIf { it.isNotEmpty() }
+        return plainLines(runsText(shelves.firstOrNull().at("description"))).takeIf { it.isNotEmpty() }
+    }
+
+    /**
+     * Текст из открытой базы LRCLIB: с таймингами (первое значение) либо обычный (второе).
+     * Без длительности не ищем: по ней отличается нужная запись.
+     */
+    private fun lrclib(title: String, artist: String, dur: Int): Pair<List<LyricLine>?, List<LyricLine>?> {
+        val name = cleanTitle(title)
+        if (dur <= 0 || name.isEmpty()) return null to null
+        fun enc(s: String) = java.net.URLEncoder.encode(s, "UTF-8").replace("+", "%20")
+        // Сначала исполнитель как есть, затем только первый из перечисленных.
+        var plain: List<LyricLine>? = null
+        for (who in listOf(artist.trim(), artist.split(',', '&').first().trim()).distinct()) {
+            val text = get("https://lrclib.net/api/search?track_name=${enc(name)}&artist_name=${enc(who)}", mapOf("User-Agent" to "RusTube Music ${BuildInfo.VERSION}"))
+            val found = try {
+                JSONArray(text ?: continue)
+            } catch (_: Exception) {
+                continue
+            }
+            val (synced, other) = pickLrclib(found, dur)
+            if (synced != null) return synced to null
+            plain = plain ?: other
+        }
+        return null to plain
     }
 
     /** Поставить или снять «Нравится». */

@@ -12,6 +12,9 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -20,9 +23,14 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.drag
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -36,6 +44,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -47,6 +56,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
+import androidx.compose.material.icons.automirrored.rounded.VolumeDown
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Download
@@ -90,6 +101,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -97,8 +109,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -115,13 +131,41 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
+import coil3.request.crossfade
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 private val Accent = Color(0xFFFF4B4B)
 private val Background = Color(0xFF0E0E10)
 private val Panel = Color(0xFF1B1B1F)
 private val PanelHigh = Color(0xFF2A2A30)
-private val Dim = Color(0xFF9A9AA3)
+private val Dim = Color(0xFFB4B4BE)
+
+// Плавающие панели и поля внутри них: полупрозрачные, сквозь них виден фон в цветах обложки.
+private val Glass = Color(0x3D000000)
+private val GlassField = Color(0x38000000)
+private val GlassHigh = Color(0x2EFFFFFF)
+
+/**
+ * Фон в цветах обложки: картинка загружается совсем маленькой и растягивается на весь экран,
+ * так что от неё остаётся плавный перелив цветов. Сверху — затемнение, чтобы читался текст.
+ */
+@Composable
+private fun Backdrop(shade: Float) {
+    Box(Modifier.fillMaxSize().background(Background)) {
+        val thumb = S.current?.thumb.orEmpty()
+        if (thumb.isNotEmpty()) {
+            AsyncImage(
+                model = ImageRequest.Builder(LocalContext.current).data(Offline.cover(thumb)).size(12).crossfade(700).build(),
+                contentDescription = null, contentScale = ContentScale.FillBounds,
+                colorFilter = remember { ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(1.35f) }) },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+        Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = shade), Color.Black.copy(alpha = shade + 0.22f)))))
+    }
+}
 
 /** Подпись автора. RusTube — от Rust, а не от «рус»: автор из Украины. */
 private const val SIGNATURE = "aufkm — are you fucking kidding me?\n" +
@@ -149,7 +193,8 @@ fun AppScreen() {
             else -> Nav.select(S.HOME)
         }
     }
-    Box(Modifier.fillMaxSize().background(Background)) {
+    Box(Modifier.fillMaxSize()) {
+        Backdrop(shade = 0.42f)
         Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
             TopPanel()
             Box(Modifier.weight(1f)) { RowList() }
@@ -161,7 +206,9 @@ fun AppScreen() {
             }
             MiniPlayer()
         }
-        AnimatedVisibility(S.nowPlaying, enter = slideInVertically { it }, exit = slideOutVertically { it }) { NowPlaying() }
+        AnimatedVisibility(S.nowPlaying, enter = slideInVertically { it }, exit = slideOutVertically { it }) {
+            Box(Modifier.fillMaxSize()) { NowPlaying() }
+        }
     }
     if (S.eqOpen) EqSheet()
     if (S.loginOpen) LoginDialog()
@@ -172,11 +219,11 @@ fun AppScreen() {
 @Composable
 private fun TopPanel() {
     Column(
-        Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp).clip(RoundedCornerShape(18.dp)).background(Panel).padding(8.dp),
+        Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp).clip(RoundedCornerShape(18.dp)).background(Glass).padding(8.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             // Вкладки — значками, как в версии для Mac.
-            Row(Modifier.weight(1f).clip(RoundedCornerShape(10.dp)).background(Background)) {
+            Row(Modifier.weight(1f).clip(RoundedCornerShape(10.dp)).background(GlassField)) {
                 val tabs = listOf(
                     Triple(Icons.Rounded.Home, tr("Главная", "Home"), S.HOME),
                     Triple(Icons.Rounded.Search, tr("Поиск", "Search"), S.SEARCH),
@@ -187,7 +234,7 @@ private fun TopPanel() {
                     val on = S.tab == tab
                     Box(
                         Modifier.weight(1f).padding(2.dp).clip(RoundedCornerShape(8.dp))
-                            .background(if (on) PanelHigh else Color.Transparent)
+                            .background(if (on) GlassHigh else Color.Transparent)
                             .clickable { Nav.select(tab) }.padding(vertical = 7.dp),
                         contentAlignment = Alignment.Center,
                     ) { Icon(icon, name, tint = if (on) Color.White else Dim, modifier = Modifier.size(22.dp)) }
@@ -209,7 +256,7 @@ private fun TopPanel() {
 private fun SearchField(modifier: Modifier) {
     val focus = LocalFocusManager.current
     Row(
-        modifier.clip(RoundedCornerShape(10.dp)).background(Background).padding(horizontal = 10.dp, vertical = 9.dp),
+        modifier.clip(RoundedCornerShape(10.dp)).background(GlassField).padding(horizontal = 10.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(Icons.Rounded.Search, null, tint = Dim, modifier = Modifier.size(18.dp))
@@ -447,7 +494,7 @@ private fun SeekBar() {
                 dragging = false
             },
             enabled = S.started,
-            colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = Accent, inactiveTrackColor = PanelHigh),
+            colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = Accent, inactiveTrackColor = GlassHigh),
             modifier = Modifier.weight(1f).height(28.dp),
         )
         Text(if (duration > 0) fmtTime(duration / 1000) else "0:00", color = Dim, fontSize = 11.sp, textAlign = TextAlign.End, modifier = Modifier.width(38.dp))
@@ -461,8 +508,8 @@ private fun Control(icon: ImageVector, name: String, tint: Color = Color.White, 
 
 @Composable
 private fun Controls(big: Boolean) {
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-        Control(Icons.Rounded.Tune, tr("Эквалайзер", "Equalizer"), tint = if (Eq.isFlat() && !S.eqOpen) Dim else Accent, size = 22) { S.eqOpen = true }
+    // Пять кнопок: «играть» ровно посередине, остальные симметрично по сторонам.
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
         Control(Icons.Rounded.Shuffle, tr("Перемешать", "Shuffle"), tint = if (S.shuffle) Accent else Dim, size = 22) { Playback.toggleShuffle() }
         Control(Icons.Rounded.SkipPrevious, tr("Предыдущий", "Previous"), size = if (big) 36 else 30) { Playback.previous() }
         Box(Modifier.size(if (big) 64.dp else 48.dp), contentAlignment = Alignment.Center) {
@@ -484,6 +531,11 @@ private fun Controls(big: Boolean) {
 }
 
 @Composable
+private fun EqButton(idle: Color) {
+    Control(Icons.Rounded.Tune, tr("Эквалайзер", "Equalizer"), tint = if (Eq.isFlat() && !S.eqOpen) idle else Accent, size = 22) { S.eqOpen = true }
+}
+
+@Composable
 private fun LikeButton() {
     val liked = S.current?.id in S.liked
     Control(if (liked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder, tr("Нравится", "Like"), tint = if (liked) Accent else Dim, size = 22) {
@@ -495,10 +547,13 @@ private fun LikeButton() {
 private fun MiniPlayer() {
     val track = S.current
     Column(
-        Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp).clip(RoundedCornerShape(18.dp)).background(Panel)
+        Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp).clip(RoundedCornerShape(18.dp)).background(Glass)
             .padding(horizontal = 10.dp, vertical = 8.dp),
     ) {
-        Row(Modifier.fillMaxWidth().clickable(enabled = track != null) { S.nowPlaying = true }, verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            Modifier.fillMaxWidth().trackSwipe().clickable(enabled = track != null) { S.nowPlaying = true },
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Cover(track?.thumb ?: "", 44)
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
@@ -511,6 +566,7 @@ private fun MiniPlayer() {
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
             }
+            EqButton(idle = Dim)
             if (track != null) LikeButton()
         }
         SeekBar()
@@ -518,17 +574,122 @@ private fun MiniPlayer() {
     }
 }
 
+/**
+ * Свайп по обложке или названию листает треки: влево — следующий, вправо — предыдущий.
+ * Содержимое едет за пальцем, а новый трек въезжает с противоположной стороны.
+ */
+@Composable
+private fun Modifier.trackSwipe(): Modifier {
+    val offset = remember { Animatable(0f) }
+    val scope = rememberCoroutineScope()
+    return pointerInput(Unit) {
+        val threshold = 64.dp.toPx()
+        detectHorizontalDragGestures(
+            onDragEnd = {
+                val x = offset.value
+                scope.launch {
+                    if (S.started && kotlin.math.abs(x) > threshold) {
+                        val side = if (x < 0) -1f else 1f
+                        offset.animateTo(side * size.width, tween(110))
+                        if (x < 0) Playback.next() else Playback.stepBack()
+                        offset.snapTo(-side * size.width * 0.6f)
+                    }
+                    offset.animateTo(0f, tween(180))
+                }
+            },
+            onDragCancel = { scope.launch { offset.animateTo(0f, tween(180)) } },
+        ) { change, dx ->
+            change.consume()
+            scope.launch { offset.snapTo(offset.value + dx) }
+        }
+    }.graphicsLayer {
+        translationX = offset.value
+        alpha = 1f - (kotlin.math.abs(offset.value) / size.width.coerceAtLeast(1f)).coerceIn(0f, 1f) * 0.8f
+    }
+}
+
+/**
+ * Текст песни. Если у строк есть время, звучащая строка подсвечена и держится посередине,
+ * а нажатие на любую строку перематывает на неё. Пока текст листают руками, он не убегает.
+ */
+@Composable
+private fun LyricsView() {
+    val lyrics = S.lyrics
+    if (lyrics == null) {
+        Text(S.lyricsNote, color = Dim, fontSize = 16.sp, textAlign = TextAlign.Center)
+        return
+    }
+    if (!lyrics.synced) {
+        Text(
+            lyrics.lines.joinToString("\n") { it.text }, color = Color.White, fontSize = 17.sp, lineHeight = 26.sp, textAlign = TextAlign.Center,
+            modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 12.dp),
+        )
+        return
+    }
+    val state = remember(lyrics) { LazyListState() }
+    var current by remember(lyrics) { mutableIntStateOf(-1) }
+    val dragged by state.interactionSource.collectIsDraggedAsState()
+    var touched by remember(lyrics) { mutableLongStateOf(0L) }
+    LaunchedEffect(dragged) { if (!dragged && touched != 0L || dragged) touched = android.os.SystemClock.uptimeMillis() }
+    LaunchedEffect(lyrics) {
+        while (true) {
+            // Чуть раньше времени: глаз успевает перейти на строку к её началу.
+            val at = Playback.progress().first + 200
+            current = lyrics.lines.indexOfLast { it.at <= at }
+            delay(100)
+        }
+    }
+    LaunchedEffect(current) {
+        if (!dragged && android.os.SystemClock.uptimeMillis() - touched > 3000) state.animateScrollToItem(current.coerceAtLeast(0))
+    }
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        // Поля в полэкрана: и первая, и последняя строка могут встать посередине.
+        LazyColumn(Modifier.fillMaxSize(), state = state, contentPadding = PaddingValues(vertical = (maxHeight / 2 - 24.dp).coerceAtLeast(0.dp))) {
+            itemsIndexed(lyrics.lines) { i, line ->
+                val color by animateColorAsState(if (i == current) Color.White else Color(0x66FFFFFF), tween(250), label = "lyric")
+                Text(
+                    line.text.ifEmpty { "♪" }, color = color, fontSize = 22.sp, lineHeight = 29.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                        .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {
+                            touched = 0L
+                            Playback.seekTo(line.at)
+                        }
+                        .padding(vertical = 9.dp),
+                )
+            }
+        }
+    }
+}
+
+/** Громкость самого плеера: музыку можно сделать тише, не трогая громкость телефона. */
+@Composable
+private fun VolumeBar() {
+    Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Icon(Icons.AutoMirrored.Rounded.VolumeDown, tr("Тише", "Quieter"), tint = Dim, modifier = Modifier.size(20.dp).clickable { Playback.setVolume(S.volume - 0.1f, save = true) })
+        Slider(
+            value = S.volume,
+            onValueChange = { Playback.setVolume(it, save = false) },
+            onValueChangeFinished = { Playback.setVolume(S.volume, save = true) },
+            colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = Color.White, inactiveTrackColor = GlassHigh),
+            modifier = Modifier.weight(1f).height(28.dp).padding(horizontal = 8.dp),
+        )
+        Icon(Icons.AutoMirrored.Rounded.VolumeUp, tr("Громче", "Louder"), tint = Dim, modifier = Modifier.size(20.dp).clickable { Playback.setVolume(S.volume + 0.1f, save = true) })
+    }
+}
+
 @Composable
 private fun NowPlaying() {
     val track = S.current
     LaunchedEffect(track?.id, S.lyricsOpen) { if (S.lyricsOpen) Nav.loadLyrics() }
+    Backdrop(shade = 0.3f)
     Column(
-        Modifier.fillMaxSize().background(Background).clickable(enabled = false) {}.statusBarsPadding().navigationBarsPadding().padding(horizontal = 20.dp),
+        Modifier.fillMaxSize().clickable(enabled = false) {}.statusBarsPadding().navigationBarsPadding().padding(horizontal = 20.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             Control(Icons.Rounded.KeyboardArrowDown, tr("Свернуть", "Close"), size = 30) { S.nowPlaying = false }
             Spacer(Modifier.weight(1f))
+            EqButton(idle = Color.White)
             Control(Icons.Rounded.Lyrics, tr("Текст песни", "Lyrics"), tint = if (S.lyricsOpen) Accent else Color.White, size = 24) { S.lyricsOpen = !S.lyricsOpen }
             val saved = track?.id in S.saved
             Control(
@@ -536,12 +697,9 @@ private fun NowPlaying() {
                 tint = if (saved) Accent else Color.White, size = 24,
             ) { if (track != null && !saved) Offline.saveTrack(track) }
         }
-        Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+        Box(Modifier.weight(1f).fillMaxWidth().trackSwipe(), contentAlignment = Alignment.Center) {
             if (S.lyricsOpen) {
-                Text(
-                    S.lyrics ?: tr("Ищу текст…", "Looking for lyrics…"), color = Color.White, fontSize = 17.sp, lineHeight = 26.sp,
-                    modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 12.dp),
-                )
+                LyricsView()
             } else if (track != null && track.thumb.isNotEmpty()) {
                 val cover = Offline.cover(track.thumb)
                 AsyncImage(
@@ -565,7 +723,8 @@ private fun NowPlaying() {
         Spacer(Modifier.height(8.dp))
         SeekBar()
         Controls(big = true)
-        Spacer(Modifier.height(16.dp))
+        VolumeBar()
+        Spacer(Modifier.height(12.dp))
     }
 }
 
@@ -594,6 +753,7 @@ private fun EqSheet() {
                         }
                     }
                 }
+                Control(Icons.Rounded.Close, tr("Закрыть", "Close"), tint = Dim, size = 22) { S.eqOpen = false }
             }
             Spacer(Modifier.height(8.dp))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -693,5 +853,5 @@ private fun LoginDialog() {
 }
 
 object BuildInfo {
-    const val VERSION = "0.4.2"
+    const val VERSION = "0.5.0"
 }

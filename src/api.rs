@@ -424,17 +424,187 @@ pub fn radio(id: &str) -> Option<Vec<Track>> {
     Some(tracks)
 }
 
-/// Текст песни (если YouTube Music его знает).
-pub fn lyrics(id: &str) -> Option<String> {
+/// Строка текста песни: с какой секунды она звучит (у текста без таймингов — 0) и сама строка.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LyricLine {
+    pub at: f64,
+    pub text: String,
+}
+
+pub struct Lyrics {
+    pub lines: Vec<LyricLine>,
+    /// У строк есть время: текст подсвечивается и прокручивается вслед за песней.
+    pub synced: bool,
+}
+
+const MUSIC_APP_UA: &str = "com.google.android.apps.youtube.music/7.21.50 (Linux; U; Android 14) gzip";
+
+/// Текст песни. Построчные тайминги YouTube отдаёт только мобильному приложению и не для всех
+/// треков; если их нет, тайминги ищутся в открытой базе LRCLIB (по названию, исполнителю и
+/// длительности — туда уходят только они, без данных сессии). Иначе — текст без таймингов.
+pub fn lyrics(track: &Track) -> Option<Lyrics> {
+    let mut plain = None;
+    if let Some(page_id) = lyrics_page(&track.id) {
+        match mobile_lyrics(&page_id).as_ref().and_then(timed_lines) {
+            Some((lines, true)) => return Some(Lyrics { lines, synced: true }),
+            Some((lines, false)) => plain = Some(lines),
+            None => plain = web_lyrics(&page_id),
+        }
+    }
+    let (synced, other) = lrclib(&track.title, &track.artist, track.dur);
+    if let Some(lines) = synced {
+        return Some(Lyrics { lines, synced: true });
+    }
+    plain.or(other).map(|lines| Lyrics { lines, synced: false })
+}
+
+/// Адрес страницы с текстом (`MPLY…`) для трека.
+fn lyrics_page(id: &str) -> Option<String> {
     let resp = innertube("next", json!({"videoId": id}))?;
     let mut ids = Vec::new();
     collect(&resp, "browseId", &mut ids);
-    let page_id = ids.iter().filter_map(|v| v.as_str()).find(|s| s.starts_with("MPLY"))?;
+    ids.iter().filter_map(|v| v.as_str()).find(|s| s.starts_with("MPLY")).map(str::to_string)
+}
+
+/// Страница текста глазами мобильного приложения: в ней есть время каждой строки. Без данных сессии.
+fn mobile_lyrics(page_id: &str) -> Option<Value> {
+    let body = json!({
+        "context": {"client": {"clientName": "ANDROID_MUSIC", "clientVersion": "7.21.50", "hl": "en"}},
+        "browseId": page_id,
+    });
+    let headers = [("Content-Type", "application/json".to_string()), ("User-Agent", MUSIC_APP_UA.to_string())];
+    let url = format!("{ORIGIN}/youtubei/v1/browse?prettyPrint=false");
+    serde_json::from_slice(&http(&url, &headers, Some(body.to_string().as_bytes()))?).ok()
+}
+
+/// Текст без таймингов — как его показывает сайт.
+fn web_lyrics(page_id: &str) -> Option<Vec<LyricLine>> {
     let page = innertube("browse", json!({"browseId": page_id}))?;
     let mut shelves = Vec::new();
     collect(&page, "musicDescriptionShelfRenderer", &mut shelves);
-    let text = runs_text(&shelves.first()?["description"]);
-    (!text.is_empty()).then_some(text)
+    let lines = plain_lines(&runs_text(&shelves.first()?["description"]));
+    (!lines.is_empty()).then_some(lines)
+}
+
+fn plain_lines(text: &str) -> Vec<LyricLine> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Vec::new();
+    }
+    text.lines().map(|l| LyricLine { at: 0.0, text: l.trim().to_string() }).collect()
+}
+
+/// Строки из ответа мобильного клиента и признак, что у каждой есть время начала.
+fn timed_lines(page: &Value) -> Option<(Vec<LyricLine>, bool)> {
+    let mut found = Vec::new();
+    collect(page, "timedLyricsData", &mut found);
+    let mut synced = true;
+    let lines: Vec<LyricLine> = found
+        .first()?
+        .as_array()?
+        .iter()
+        .filter_map(|line| {
+            let text = line["lyricLine"].as_str()?.trim().to_string();
+            let start = &line["cueRange"]["startTimeMilliseconds"];
+            let ms = start.as_str().and_then(|s| s.parse::<f64>().ok()).or(start.as_f64());
+            synced &= ms.is_some();
+            Some(LyricLine { at: ms.unwrap_or(0.0) / 1000.0, text })
+        })
+        .collect();
+    (!lines.is_empty()).then_some((lines, synced))
+}
+
+/// Текст в формате LRC: `[01:02.50] строка`. Пустая строка — проигрыш.
+fn parse_lrc(text: &str) -> Vec<LyricLine> {
+    let mut lines = Vec::new();
+    for raw in text.lines() {
+        let mut rest = raw.trim();
+        let mut times = Vec::new();
+        while let Some((tag, tail)) = rest.strip_prefix('[').and_then(|r| r.split_once(']')) {
+            // Служебные метки вроде [ar:Исполнитель] — не время.
+            let Some(at) = lrc_time(tag) else { break };
+            times.push(at);
+            rest = tail.trim_start();
+        }
+        let text = if rest.is_empty() { "♪" } else { rest };
+        lines.extend(times.into_iter().map(|at| LyricLine { at, text: text.to_string() }));
+    }
+    lines.sort_by(|a, b| a.at.total_cmp(&b.at));
+    lines
+}
+
+fn lrc_time(tag: &str) -> Option<f64> {
+    let (minutes, seconds) = tag.split_once(':')?;
+    let seconds = seconds.trim().parse::<f64>().ok().filter(|s| (0.0..60.0).contains(s))?;
+    Some(minutes.trim().parse::<u32>().ok()? as f64 * 60.0 + seconds)
+}
+
+/// Название без пометок вроде «(Official Video)» — в базах текстов их нет.
+fn clean_title(title: &str) -> String {
+    const NOISE: [&str; 9] = ["official", "video", "audio", "lyric", "visualizer", "remaster", "клип", "видео", "текст"];
+    let mut out = String::new();
+    let mut rest = title;
+    while let Some(open) = rest.find(['(', '[']) {
+        let close = if rest[open..].starts_with('(') { ')' } else { ']' };
+        let Some(len) = rest[open..].find(close) else { break };
+        let inside = rest[open + 1..open + len].to_lowercase();
+        out.push_str(&rest[..open]);
+        if !NOISE.iter().any(|word| inside.contains(word)) {
+            out.push_str(&rest[open..=open + len]);
+        }
+        rest = &rest[open + len + 1..];
+    }
+    out.push_str(rest);
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn percent_encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// Из найденных в LRCLIB записей — текст той, что совпадает с треком по длительности:
+/// с таймингами (первое значение) либо, если таких нет, обычный (второе).
+fn pick_lrclib(found: &Value, dur: u32) -> (Option<Vec<LyricLine>>, Option<Vec<LyricLine>>) {
+    let fits: Vec<&Value> = found
+        .as_array()
+        .map(|records| records.iter().filter(|r| (r["duration"].as_f64().unwrap_or(0.0) - dur as f64).abs() <= 2.0).collect())
+        .unwrap_or_default();
+    let text = |key: &str, parse: fn(&str) -> Vec<LyricLine>| {
+        fits.iter().filter_map(|r| r[key].as_str()).map(parse).find(|lines| !lines.is_empty())
+    };
+    (text("syncedLyrics", parse_lrc), text("plainLyrics", plain_lines))
+}
+
+/// Текст из открытой базы LRCLIB. Без длительности не ищем: по ней отличается нужная запись
+/// (у клипа и у альбомной версии время строк разное).
+fn lrclib(title: &str, artist: &str, dur: u32) -> (Option<Vec<LyricLine>>, Option<Vec<LyricLine>>) {
+    let title = clean_title(title);
+    if dur == 0 || title.is_empty() {
+        return (None, None);
+    }
+    // Сначала исполнитель как есть, затем только первый из перечисленных.
+    let first = artist.split([',', '&']).next().unwrap_or("").trim();
+    let mut plain = None;
+    for name in [artist.trim(), first] {
+        let url = format!("https://lrclib.net/api/search?track_name={}&artist_name={}", percent_encode(&title), percent_encode(name));
+        let agent = [("User-Agent", format!("RusTube Music {}", env!("CARGO_PKG_VERSION")))];
+        if let Some(found) = http(&url, &agent, None).and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()) {
+            let (synced, other) = pick_lrclib(&found, dur);
+            if synced.is_some() {
+                return (synced, None);
+            }
+            plain = plain.or(other);
+        }
+        if first == artist.trim() {
+            break;
+        }
+    }
+    (None, plain)
 }
 
 /// Поставить или снять «Нравится».
@@ -530,6 +700,47 @@ pub fn download(id: &str) -> Result<(String, u32), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_timed_lyrics() {
+        let page = json!({"contents": {"x": {"timedLyricsModel": {"lyricsData": {"timedLyricsData": [
+            {"lyricLine": "♪", "cueRange": {"startTimeMilliseconds": "0", "endTimeMilliseconds": "18870"}},
+            {"lyricLine": "We're no strangers to love", "cueRange": {"startTimeMilliseconds": "18870"}},
+            {"lyricLine": "You know the rules", "cueRange": {"startTimeMilliseconds": 22850}}]}}}}});
+        let (lines, synced) = timed_lines(&page).unwrap();
+        assert!(synced);
+        assert_eq!(lines[1], LyricLine { at: 18.87, text: "We're no strangers to love".into() });
+        assert_eq!(lines[2].at, 22.85);
+        // У клипов те же строки приходят без времени — это обычный текст.
+        let untimed = json!({"timedLyricsData": [{"lyricLine": "One"}, {"lyricLine": "Two"}]});
+        let (lines, synced) = timed_lines(&untimed).unwrap();
+        assert!(!synced);
+        assert_eq!(lines.len(), 2);
+        assert!(timed_lines(&json!({"contents": []})).is_none());
+    }
+
+    #[test]
+    fn parses_lrc() {
+        let lines = parse_lrc("[ar:Somebody]\n[00:12.50] First\n[01:05.00][00:30.25]Chorus\n[00:20.00]\nno time here\n");
+        let got: Vec<(f64, &str)> = lines.iter().map(|l| (l.at, l.text.as_str())).collect();
+        assert_eq!(got, [(12.5, "First"), (20.0, "♪"), (30.25, "Chorus"), (65.0, "Chorus")]);
+    }
+
+    #[test]
+    fn cleans_titles_and_picks_by_duration() {
+        assert_eq!(clean_title("Song (Official Video) [Remastered 2011]"), "Song");
+        assert_eq!(clean_title("Song (feat. Other) (Lyric Video)"), "Song (feat. Other)");
+        assert_eq!(clean_title("Half (open"), "Half (open");
+        assert_eq!(percent_encode("AC/DC & Ко"), "AC%2FDC%20%26%20%D0%9A%D0%BE");
+        let found = json!([
+            {"duration": 300.0, "syncedLyrics": "[00:01.00] wrong version"},
+            {"duration": 214.0, "syncedLyrics": null, "plainLyrics": "plain one\nplain two"},
+            {"duration": 212.5, "syncedLyrics": "[00:18.87] right"}]);
+        let (synced, plain) = pick_lrclib(&found, 213);
+        assert_eq!(synced.unwrap()[0], LyricLine { at: 18.87, text: "right".into() });
+        assert_eq!(plain.unwrap().len(), 2);
+        assert!(pick_lrclib(&found, 100).0.is_none());
+    }
 
     #[test]
     fn parses_durations() {

@@ -20,6 +20,14 @@ pub struct Size {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Point {
+    pub x: f64,
+    pub y: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct Range {
     pub loc: usize,
     pub len: usize,
@@ -61,6 +69,8 @@ unsafe extern "C" {
 #[link(name = "AVFoundation", kind = "framework")]
 unsafe extern "C" {
     pub static AVPlayerItemDidPlayToEndTimeNotification: Id;
+    pub static NSScrollViewDidLiveScrollNotification: Id;
+    pub fn NSRectFillUsingOperation(rect: Rect, operation: usize);
 }
 
 #[link(name = "CoreMedia", kind = "framework")]
